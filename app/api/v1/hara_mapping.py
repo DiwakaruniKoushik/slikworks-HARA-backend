@@ -1,0 +1,159 @@
+# app/api/v1/hara_mapping.py
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from motor.motor_asyncio import AsyncIOMotorDatabase
+from bson import ObjectId
+from typing import List
+
+from app.deps import get_db
+from app.models.hara_mappings import (
+    HaraMappingCreate, 
+    HaraMappingResponse, 
+    HaraMappingsBulkResponse, 
+)
+from app.repos.hara_mapping_repo import HaraMappingRepository
+from app.utils.webhook_helper import trigger_hara_update_webhook
+
+router = APIRouter()
+
+# =============================================================================
+# HELPERS
+# =============================================================================
+
+async def _get_user_email(user_id: str, db: AsyncIOMotorDatabase) -> str:
+    try: 
+        user = await db.users.find_one({"_id": ObjectId(user_id)})
+        if user and "email" in user:
+            return user["email"]
+    except Exception:
+        pass
+    return user_id  # fallback to user_id if email not found
+
+def _to_response(doc) -> HaraMappingResponse:
+    return HaraMappingResponse(
+    id=str(doc.id),
+    project_id=doc.project_id,
+    hara_study_id=doc.hara_study_id,
+    hazard_id=doc.hazard_id,
+    operating_scenario_ids=doc.operating_scenario_ids,
+    updated_by=doc.updated_by,
+    created_at=doc.created_at,
+    updated_at=doc.updated_at,
+    )
+    
+async def _webhook(project_id: str, user_email: str, hara_study_id: str, metadata: dict):
+    await trigger_hara_update_webhook(
+        project_id=project_id,
+        user_email=user_email,
+        update_type="mapping",
+        hara_id=hara_study_id,
+        metadata=metadata
+    )
+    
+    
+# =============================================================================
+# GET ALL MAPPINGS FOR A STUDY
+# GET /api/v1/hara/{hara_study_id}/mappings
+#
+# Returns all mappings for a study. Frontend uses this to initialise
+# the mapping tab — one call loads the full state.
+# =============================================================================
+
+@router.get(
+    "/{hara_study_id}/mappings",
+    response_model=HaraMappingsBulkResponse,
+    summary="Get all hazard→OS mappings for a HARA study",
+)
+async def get_mappings(
+    hara_study_id: str,
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    repo     = HaraMappingRepository(db)
+    mappings = await repo.get_by_study(hara_study_id)
+    return HaraMappingsBulkResponse(
+        hara_study_id=hara_study_id,
+        mappings=[_to_response(m) for m in mappings],
+    )
+
+
+# =============================================================================
+# UPSERT MAPPING FOR A HAZARD
+# POST /api/v1/hara/{hara_study_id}/mappings
+#
+# Creates or replaces the OS list for a given hazard.
+# Passing an empty operatingScenarioIds list effectively clears the mapping.
+# =============================================================================
+
+@router.post(
+    "/{hara_study_id}/mappings",
+    response_model=HaraMappingResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Create or update the OS mapping for a hazard",
+)
+async def upsert_mapping(
+    hara_study_id: str,
+    data: HaraMappingCreate,
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    if data.hara_study_id != hara_study_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="hara_study_id in URL and body do not match",
+        )
+
+    repo   = HaraMappingRepository(db)
+    result = await repo.upsert(data)
+
+    user_email = await _get_user_email(data.updated_by, db)
+    await _webhook(
+        project_id=data.project_id,
+        user_email=user_email,
+        hara_study_id=hara_study_id,
+        metadata={
+            "changeType":            "mapping_update",
+            "hazardId":              data.hazard_id,
+            "operatingScenarioIds":  data.operating_scenario_ids,
+        },
+    )
+
+    return _to_response(result)
+
+
+# =============================================================================
+# DELETE MAPPING FOR A HAZARD
+# DELETE /api/v1/hara/{hara_study_id}/mappings/{hazard_id}
+#
+# Removes all OS links for the given hazard.
+# =============================================================================
+
+@router.delete(
+    "/{hara_study_id}/mappings/{hazard_id}",
+    summary="Remove all OS mappings for a hazard",
+)
+async def delete_mapping(
+    hara_study_id: str,
+    hazard_id:     str,
+    project_id:    str  = Query(...),
+    updated_by:    str  = Query(default="system"),
+    db:            AsyncIOMotorDatabase = Depends(get_db),
+):
+    repo    = HaraMappingRepository(db)
+    deleted = await repo.delete_by_hazard(hara_study_id, hazard_id)
+
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Mapping not found",
+        )
+
+    user_email = await _get_user_email(updated_by, db)
+    await _webhook(
+        project_id=project_id,
+        user_email=user_email,
+        hara_study_id=hara_study_id,
+        metadata={"changeType": "mapping_delete", "hazardId": hazard_id},
+    )
+
+    return {"success": True, "message": "Mapping deleted"}
+    
+    

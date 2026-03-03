@@ -1,0 +1,409 @@
+# app/api/v1/hara_data.py
+
+"""
+HARA Data API — Operating Scenarios + Hazards
+
+Mount prefix (in main.py):
+    app.include_router(hara_data.router, prefix="/api/v1/hara", tags=["hara-data"])
+
+Resulting URL groups:
+    /api/v1/hara/{hara_study_id}/operating-scenarios/...
+    /api/v1/hara/{hara_study_id}/hazards/...
+"""
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from motor.motor_asyncio import AsyncIOMotorDatabase
+from bson import ObjectId
+from typing import List
+
+from app.deps import get_db
+from app.models.hara_data import (
+    BulkUploadResponse,
+    HaraHazardResponse,
+    HaraHazardUpdate,
+    HazopImportRequest,
+    OperatingScenarioCreate,
+    OperatingScenarioResponse,
+    OperatingScenarioUpdate,
+)
+from app.services.hara_data_service import HaraDataService
+from app.utils.webhook_helper import trigger_hara_update_webhook
+
+router = APIRouter()
+
+
+# =============================================================================
+# HELPERS
+# =============================================================================
+
+async def _get_user_email(user_id: str, db: AsyncIOMotorDatabase) -> str:
+    """Resolve a MongoDB user ID to an email, falling back to the raw value."""
+    try:
+        user = await db.users.find_one({"_id": ObjectId(user_id)})
+        if user and "email" in user:
+            return user["email"]
+    except Exception:
+        pass
+    return user_id
+
+
+async def _webhook(
+    project_id: str,
+    user_email: str,
+    hara_study_id: str,
+    update_type: str = "data_setup",
+    metadata: dict | None = None,
+):
+    await trigger_hara_update_webhook(
+        project_id=project_id,
+        user_email=user_email,
+        update_type=update_type,
+        hara_id=hara_study_id,
+        metadata=metadata,
+    )
+
+
+# =============================================================================
+# OPERATING SCENARIOS — MANUAL UPLOAD
+# POST /api/v1/hara/{hara_study_id}/operating-scenarios/manual
+# =============================================================================
+
+class _OsManualRequest:
+    """Inline request model parsed from JSON body."""
+    pass
+
+from pydantic import BaseModel, Field, ConfigDict
+
+class OsManualRequest(BaseModel):
+    project_id:    str                           = Field(..., alias="projectId")
+    uploaded_by:   str                           = Field(..., alias="uploadedBy")
+    scenarios:     List[OperatingScenarioCreate]
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+@router.post(
+    "/{hara_study_id}/operating-scenarios/manual",
+    response_model=BulkUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Manually add operating scenarios",
+)
+async def create_scenarios_manual(
+    hara_study_id: str,
+    data:          OsManualRequest,
+    db:            AsyncIOMotorDatabase = Depends(get_db),
+):
+    svc    = HaraDataService(db)
+    result = await svc.create_scenarios_bulk(
+        items=data.scenarios,
+        upload_method="manual",
+        uploaded_by=data.uploaded_by,
+        project_id=data.project_id,
+        hara_study_id=hara_study_id,
+    )
+    user_email = await _get_user_email(data.uploaded_by, db)
+    await _webhook(
+        data.project_id, user_email, hara_study_id,
+        metadata={"changeType": "operating_scenario_add", "count": result.count},
+    )
+    return result
+
+
+# =============================================================================
+# OPERATING SCENARIOS — EXCEL UPLOAD
+# POST /api/v1/hara/{hara_study_id}/operating-scenarios/excel
+# =============================================================================
+
+@router.post(
+    "/{hara_study_id}/operating-scenarios/excel",
+    response_model=BulkUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Upload operating scenarios from Excel",
+    description=(
+        "Excel must contain columns: "
+        "operating_scenario_id, type, scenario, exposure (E0-E4), "
+        "exposure_rationale. Optional: image."
+    ),
+)
+async def create_scenarios_excel(
+    hara_study_id: str,
+    project_id:    str          = Form(...),
+    uploaded_by:   str          = Form(...),
+    file:          UploadFile   = File(...),
+    db:            AsyncIOMotorDatabase = Depends(get_db),
+):
+    if not file.filename.endswith((".xlsx", ".xls")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="File must be an Excel file (.xlsx or .xls)",
+        )
+
+    svc       = HaraDataService(db)
+    raw_bytes = await file.read()
+    items     = await svc.parse_scenarios_excel(raw_bytes)
+    result    = await svc.create_scenarios_bulk(
+        items=items,
+        upload_method="excel",
+        uploaded_by=uploaded_by,
+        project_id=project_id,
+        hara_study_id=hara_study_id,
+    )
+    user_email = await _get_user_email(uploaded_by, db)
+    await _webhook(
+        project_id, user_email, hara_study_id,
+        metadata={"changeType": "operating_scenario_add", "count": result.count},
+    )
+    return result
+
+
+# =============================================================================
+# OPERATING SCENARIOS — READ / UPDATE / DELETE
+# =============================================================================
+
+@router.get(
+    "/{hara_study_id}/operating-scenarios",
+    response_model=List[OperatingScenarioResponse],
+    summary="Get all operating scenarios for a HARA study",
+)
+async def get_scenarios(
+    hara_study_id: str,
+    db:            AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await HaraDataService(db).get_scenarios_by_study(hara_study_id)
+
+
+@router.patch(
+    "/{hara_study_id}/operating-scenarios/{scenario_id}",
+    response_model=OperatingScenarioResponse,
+    summary="Update an operating scenario",
+)
+async def update_scenario(
+    hara_study_id: str,
+    scenario_id:   str,
+    data:          OperatingScenarioUpdate,
+    updated_by:    str                  = Query(default="system"),
+    db:            AsyncIOMotorDatabase = Depends(get_db),
+):
+    svc    = HaraDataService(db)
+    doc    = await svc.os_repo.get_by_id(scenario_id)
+    result = await svc.update_scenario(scenario_id, data)
+    if doc:
+        await _webhook(
+            doc.project_id, updated_by, hara_study_id,
+            metadata={"changeType": "operating_scenario_edit", "scenarioId": scenario_id},
+        )
+    return result
+
+
+@router.delete(
+    "/{hara_study_id}/operating-scenarios/{scenario_id}",
+    summary="Delete an operating scenario",
+)
+async def delete_scenario(
+    hara_study_id: str,
+    scenario_id:   str,
+    updated_by:    str                  = Query(default="system"),
+    db:            AsyncIOMotorDatabase = Depends(get_db),
+):
+    svc = HaraDataService(db)
+    doc = await svc.os_repo.get_by_id(scenario_id)
+    result = await svc.delete_scenario(scenario_id)
+    if doc:
+        await _webhook(
+            doc.project_id, updated_by, hara_study_id,
+            metadata={"changeType": "operating_scenario_delete", "scenarioId": scenario_id},
+        )
+    return result
+
+
+# =============================================================================
+# HAZARDS — HAZOP IMPORT
+# POST /api/v1/hara/{hara_study_id}/hazards/from-hazop
+#
+# Imports hazards from a HAZOP study as snapshots.
+# Each imported hazard carries the F×GW combinations it was linked to.
+# Duplicates (same source_hazard_object_id) are silently skipped.
+# =============================================================================
+
+@router.post(
+    "/{hara_study_id}/hazards/from-hazop",
+    response_model=BulkUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Import hazards from a HAZOP study",
+    description=(
+        "Performs a snapshot import: hazard data is copied into HARA's own collection. "
+        "Each hazard carries the Function×Guideword combinations it appeared in. "
+        "Re-importing the same hazard is safe — duplicates are skipped automatically."
+    ),
+)
+async def import_hazards_from_hazop(
+    hara_study_id: str,
+    data:          HazopImportRequest,
+    db:            AsyncIOMotorDatabase = Depends(get_db),
+):
+    # Ensure path param and body are consistent
+    if data.hara_study_id != hara_study_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="hara_study_id in URL and body do not match",
+        )
+
+    svc    = HaraDataService(db)
+    result = await svc.import_hazards_from_hazop(data)
+
+    user_email = await _get_user_email(data.uploaded_by, db)
+    await _webhook(
+        data.project_id, user_email, hara_study_id,
+        metadata={
+            "changeType":          "hazard_hazop_import",
+            "sourceHazopStudyId":  data.source_hazop_study_id,
+            "count":               result.count,
+        },
+    )
+    return result
+
+
+# =============================================================================
+# HAZARDS — LIST AVAILABLE FROM A HAZOP STUDY (for the import picker UI)
+# GET /api/v1/hara/{hara_study_id}/hazards/available-from-hazop/{hazop_study_id}
+#
+# Returns hazards from HAZOP that haven't been imported yet.
+# The frontend uses this to populate the selection modal.
+# =============================================================================
+
+@router.get(
+    "/{hara_study_id}/hazards/available-from-hazop/{hazop_study_id}",
+    summary="List HAZOP hazards not yet imported into this HARA study",
+    description=(
+        "Returns all hazards from the given HAZOP study that appear in at least "
+        "one mapping, along with which F×GW combinations they belong to. "
+        "Already-imported hazards are excluded."
+    ),
+)
+async def list_available_hazop_hazards(
+    hara_study_id: str,
+    hazop_study_id: str,
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    # Load all hazard mappings from HAZOP
+    hazard_to_combos: dict = {}
+    async for mapping in db["hazard_mappings"].find({"hazop_study_id": hazop_study_id}):
+        for h_id in mapping.get("hazard_ids", []):
+            hazard_to_combos.setdefault(h_id, []).append(
+                (mapping["function_id"], mapping["guideword_id"])
+            )
+
+    if not hazard_to_combos:
+        return {"hazards": [], "total": 0}
+
+    # Pre-fetch functions and guidewords for name resolution
+    # Mappings store MongoDB _id as function_id/guideword_id — key by _id string
+    func_map = {}
+    async for f in db["hazop_functions"].find({"hazop_study_id": hazop_study_id}):
+        func_map[str(f["_id"])] = f
+
+    gw_map = {}
+    async for g in db["hazop_guidewords"].find({"hazop_study_id": hazop_study_id}):
+        gw_map[str(g["_id"])] = g
+
+    # Load HAZOP hazard docs
+    hazop_docs = {}
+    async for h in db["hazop_hazards"].find(
+        {"hazop_study_id": hazop_study_id, "hazard_id": {"$in": list(hazard_to_combos.keys())}}
+    ):
+        hazop_docs[h["hazard_id"]] = h
+
+    # Find which have already been imported
+    already_imported = set()
+    async for imported in db["hara_hazards"].find(
+        {"hara_study_id": hara_study_id, "source_hazop_study_id": hazop_study_id}
+    ):
+        already_imported.add(imported.get("source_hazard_object_id"))
+
+    # Build response
+    available = []
+    for h_id, combos in hazard_to_combos.items():
+        doc = hazop_docs.get(h_id)
+        if not doc:
+            continue
+        if str(doc["_id"]) in already_imported:
+            continue
+
+        links = [
+            {
+                "functionId":    fid,
+                "functionName":  func_map.get(fid, {}).get("name") or func_map.get(fid, {}).get("function_id") or fid,
+                "guidewordId":   gid,
+                "guidewordName": gw_map.get(gid, {}).get("name") or gw_map.get(gid, {}).get("guideword_id") or gid,
+            }
+            for fid, gid in combos
+        ]
+
+        available.append({
+            "hazardObjectId":        str(doc["_id"]),
+            "hazardId":              doc["hazard_id"],
+            "name":                  doc["name"],
+            "description":           doc.get("description"),
+            "severity":              doc.get("severity", "Medium"),
+            "functionGuidewordLinks": links,
+        })
+
+    return {"hazards": available, "total": len(available)}
+
+
+# =============================================================================
+# HAZARDS — READ / UPDATE / DELETE
+# =============================================================================
+
+@router.get(
+    "/{hara_study_id}/hazards",
+    response_model=List[HaraHazardResponse],
+    summary="Get all hazards for a HARA study",
+)
+async def get_hazards(
+    hara_study_id: str,
+    db:            AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await HaraDataService(db).get_hazards_by_study(hara_study_id)
+
+
+@router.patch(
+    "/{hara_study_id}/hazards/{hazard_object_id}",
+    response_model=HaraHazardResponse,
+    summary="Update a hazard",
+)
+async def update_hazard(
+    hara_study_id:    str,
+    hazard_object_id: str,
+    data:             HaraHazardUpdate,
+    updated_by:       str                  = Query(default="system"),
+    db:               AsyncIOMotorDatabase = Depends(get_db),
+):
+    svc    = HaraDataService(db)
+    result = await svc.update_hazard(hazard_object_id, data)
+    await _webhook(
+        result.project_id, updated_by, hara_study_id,
+        metadata={"changeType": "hazard_edit", "hazardId": hazard_object_id},
+    )
+    return result
+
+
+@router.delete(
+    "/{hara_study_id}/hazards/{hazard_object_id}",
+    summary="Delete a hazard",
+)
+async def delete_hazard(
+    hara_study_id:    str,
+    hazard_object_id: str,
+    updated_by:       str                  = Query(default="system"),
+    db:               AsyncIOMotorDatabase = Depends(get_db),
+):
+    svc = HaraDataService(db)
+    doc = await svc.hazard_repo.get_by_id(hazard_object_id)
+    result = await svc.delete_hazard(hazard_object_id)
+    if doc:
+        await _webhook(
+            doc.project_id, updated_by, hara_study_id,
+            metadata={"changeType": "hazard_delete", "hazardId": hazard_object_id},
+        )
+    return result
