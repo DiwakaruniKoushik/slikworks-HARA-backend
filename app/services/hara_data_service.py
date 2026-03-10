@@ -2,12 +2,6 @@
 
 """
 Business logic for HARA Operating Scenarios and Hazards.
-
-Key responsibilities:
-  - Manual + Excel bulk upload for operating scenarios
-  - Manual hazard creation
-  - HAZOP import: snapshot hazards + resolve F×GW links upfront
-  - Response serialisation helpers
 """
 
 import io
@@ -40,27 +34,23 @@ from app.repos.hara_data_repo import (
 
 logger = logging.getLogger(__name__)
 
-# Valid ISO 26262 exposure values accepted in Excel / manual upload
 _VALID_EXPOSURE: set = {"E0", "E1", "E2", "E3", "E4"}
 
-# ── Excel column name normalisers ─────────────────────────────────────────────
 _OS_COLUMN_MAP: Dict[str, str] = {
-    # Flexible aliases → canonical snake_case names
-    "id":                      "operating_scenario_id",
-    "operating_scenario_id":   "operating_scenario_id",
-    "operatingscenarioid":     "operating_scenario_id",
-    "type":                    "type",
-    "scenario":                "scenario",
-    "exposure":                "exposure",
-    "exposure_rationale":      "exposure_rationale",
-    "exposurerationale":       "exposure_rationale",
-    "rationale":               "exposure_rationale",
-    "image":                   "image",
+    "id":                    "operating_scenario_id",
+    "operating_scenario_id": "operating_scenario_id",
+    "operatingscenarioid":   "operating_scenario_id",
+    "type":                  "type",
+    "scenario":              "scenario",
+    "exposure":              "exposure",
+    "exposure_rationale":    "exposure_rationale",
+    "exposurerationale":     "exposure_rationale",
+    "rationale":             "exposure_rationale",
+    "image":                 "image",
 }
 
 
 def _normalise_columns(df: pd.DataFrame, col_map: Dict[str, str]) -> pd.DataFrame:
-    """Lower-strip column names and remap using col_map."""
     df.columns = [c.strip().lower().replace(" ", "_") for c in df.columns]
     df.rename(columns=col_map, inplace=True)
     return df
@@ -135,7 +125,6 @@ class HaraDataService:
     ) -> BulkUploadResponse:
         docs: List[dict] = []
         now = datetime.utcnow()
-
         for item in items:
             docs.append({
                 "project_id":            project_id,
@@ -151,7 +140,6 @@ class HaraDataService:
                 "created_at":            now,
                 "updated_at":            now,
             })
-
         created = await self.os_repo.bulk_create(docs)
         return BulkUploadResponse(
             data_type="operating_scenarios",
@@ -164,20 +152,10 @@ class HaraDataService:
     # =========================================================================
 
     async def parse_scenarios_excel(self, file_bytes: bytes) -> List[OperatingScenarioCreate]:
-        """
-        Parse an Excel file into a list of OperatingScenarioCreate objects.
-
-        Required columns  : operating_scenario_id, type, scenario,
-                            exposure, exposure_rationale
-        Optional column   : image
-        """
         try:
             df = pd.read_excel(io.BytesIO(file_bytes))
         except Exception as e:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Could not read Excel file: {e}",
-            )
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Could not read Excel file: {e}")
 
         df = _normalise_columns(df, _OS_COLUMN_MAP)
         df.dropna(how="all", inplace=True)
@@ -187,33 +165,25 @@ class HaraDataService:
         if missing:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=(
-                    f"Excel is missing required columns: {sorted(missing)}. "
-                    f"Expected: operating_scenario_id, type, scenario, exposure, exposure_rationale"
-                ),
+                detail=f"Excel is missing required columns: {sorted(missing)}.",
             )
 
         items: List[OperatingScenarioCreate] = []
         errors: List[str] = []
 
         for idx, row in df.iterrows():
-            row_num = idx + 2  # 1-based, accounting for header row
-
-            # ── required field checks ─────────────────────────────────────
+            row_num = idx + 2
             for col in required:
                 if pd.isna(row.get(col)) or str(row.get(col, "")).strip() == "":
                     errors.append(f"Row {row_num}: '{col}' is empty")
 
             exposure_raw = str(row.get("exposure", "")).strip().upper()
             if exposure_raw not in _VALID_EXPOSURE:
-                errors.append(
-                    f"Row {row_num}: exposure '{exposure_raw}' is invalid. "
-                    f"Must be one of {sorted(_VALID_EXPOSURE)}"
-                )
+                errors.append(f"Row {row_num}: exposure '{exposure_raw}' is invalid. Must be one of {sorted(_VALID_EXPOSURE)}")
                 continue
 
             if errors:
-                continue  # accumulate all errors before raising
+                continue
 
             items.append(
                 OperatingScenarioCreate(
@@ -227,16 +197,10 @@ class HaraDataService:
             )
 
         if errors:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail={"message": "Excel validation failed", "errors": errors},
-            )
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail={"message": "Excel validation failed", "errors": errors})
 
         if not items:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Excel file contained no valid rows after parsing.",
-            )
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Excel file contained no valid rows after parsing.")
 
         return items
 
@@ -248,11 +212,7 @@ class HaraDataService:
         docs = await self.os_repo.get_by_study(hara_study_id)
         return [self._os_to_response(d) for d in docs]
 
-    async def update_scenario(
-        self,
-        scenario_id: str,
-        data: OperatingScenarioUpdate,
-    ) -> OperatingScenarioResponse:
+    async def update_scenario(self, scenario_id: str, data: OperatingScenarioUpdate) -> OperatingScenarioResponse:
         updated = await self.os_repo.update(scenario_id, data)
         if not updated:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Operating scenario not found")
@@ -267,28 +227,22 @@ class HaraDataService:
     # =========================================================================
     # HAZARDS — HAZOP IMPORT
     #
-    # Flow:
-    #   1. Load all hazard mapping documents for the source HAZOP study
-    #   2. For each hazard_id referenced in mappings, load the hazard doc
-    #      from hazop_hazards collection
-    #   3. Resolve function + guideword names for each mapping
-    #   4. Snapshot-copy into hara_hazards, skipping duplicates
+    # Issue 4: Generates HARA-scoped sequential IDs (H001, H002, H003...)
+    # instead of copying the HAZOP hazard_id directly.
+    #
+    # This prevents ID collisions when importing from multiple HAZOP studies
+    # that may have overlapping hazard IDs (e.g. both studies have "H001").
+    # The original HAZOP hazard_id is preserved in source_hazard_object_id
+    # for full traceability back to the source.
     # =========================================================================
 
-    async def import_hazards_from_hazop(
-        self,
-        req: HazopImportRequest,
-    ) -> BulkUploadResponse:
+    async def import_hazards_from_hazop(self, req: HazopImportRequest) -> BulkUploadResponse:
         db  = self.db
         now = datetime.utcnow()
 
-        # ── Step 1: Load HAZOP hazard mappings ───────────────────────────────
-        # Build a map: hazard_id → list of (function_id, guideword_id)
+        # ── Step 1: Load hazard mappings ──────────────────────────────────────
         hazard_to_combos: Dict[str, List[Tuple[str, str]]] = {}
-
-        async for mapping in db["hazard_mappings"].find(
-            {"hazop_study_id": req.source_hazop_study_id}
-        ):
+        async for mapping in db["hazard_mappings"].find({"hazop_study_id": req.source_hazop_study_id}):
             for h_id in mapping.get("hazard_ids", []):
                 hazard_to_combos.setdefault(h_id, []).append(
                     (mapping["function_id"], mapping["guideword_id"])
@@ -297,24 +251,17 @@ class HaraDataService:
         if not hazard_to_combos:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=(
-                    f"No hazard mappings found for HAZOP study '{req.source_hazop_study_id}'. "
-                    "Make sure the HAZOP worksheet has been generated."
-                ),
+                detail=f"No hazard mappings found for HAZOP study '{req.source_hazop_study_id}'. Make sure the HAZOP worksheet has been generated.",
             )
 
-        # ── Step 2: Filter to requested hazard_ids (if provided) ─────────────
+        # ── Step 2: Filter to requested hazard_ids ────────────────────────────
         target_hazard_ids = set(req.hazard_ids) if req.hazard_ids else set(hazard_to_combos.keys())
         hazard_to_combos  = {k: v for k, v in hazard_to_combos.items() if k in target_hazard_ids}
 
         if not hazard_to_combos:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="None of the requested hazard IDs appear in HAZOP mappings.",
-            )
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="None of the requested hazard IDs appear in HAZOP mappings.")
 
-        # ── Step 3: Pre-fetch functions and guidewords for name resolution ────
-        # Mappings store MongoDB _id as function_id/guideword_id — key by _id string
+        # ── Step 3: Pre-fetch functions and guidewords ────────────────────────
         func_map: Dict[str, dict] = {}
         async for f in db["hazop_functions"].find({"hazop_study_id": req.source_hazop_study_id}):
             func_map[str(f["_id"])] = f
@@ -325,15 +272,22 @@ class HaraDataService:
 
         # ── Step 4: Load HAZOP hazard documents ───────────────────────────────
         hazop_hazard_docs: Dict[str, dict] = {}
-        async for h in db["hazop_hazards"].find(
-            {
-                "hazop_study_id": req.source_hazop_study_id,
-                "hazard_id":      {"$in": list(hazard_to_combos.keys())},
-            }
-        ):
+        async for h in db["hazop_hazards"].find({
+            "hazop_study_id": req.source_hazop_study_id,
+            "hazard_id": {"$in": list(hazard_to_combos.keys())},
+        }):
             hazop_hazard_docs[h["hazard_id"]] = h
 
-        # ── Step 5: Build HARA hazard documents, skip duplicates ─────────────
+        # ── Step 5: Count existing hazards for sequential ID generation ───────
+        # Issue 4: Count ALL existing hazards in this HARA study (from any
+        # source) to assign a globally sequential ID within the study.
+        # Format: H001, H002, H003... unique per HARA study, independent
+        # of whatever IDs were used in the originating HAZOP study.
+        existing_count = await db["hara_hazards"].count_documents(
+            {"hara_study_id": req.hara_study_id}
+        )
+
+        # ── Step 6: Build HARA hazard documents, skip duplicates ──────────────
         docs_to_insert: List[dict] = []
         skipped: List[str] = []
 
@@ -346,7 +300,7 @@ class HaraDataService:
 
             source_hazard_object_id = str(hazop_doc["_id"])
 
-            # Duplicate check: don't re-import the same HAZOP hazard doc
+            # Duplicate check by source MongoDB _id (not by HAZOP hazard_id)
             existing = await self.hazard_repo.get_by_source_hazard_object_id(
                 req.hara_study_id,
                 source_hazard_object_id,
@@ -355,6 +309,9 @@ class HaraDataService:
                 logger.info("Hazard '%s' already imported — skipping", h_id)
                 skipped.append(h_id)
                 continue
+
+            # Issue 4: Generate HARA-scoped sequential ID
+            hara_hazard_id = f"H{(existing_count + len(docs_to_insert) + 1):03d}"
 
             # Build F×GW links with resolved names
             links: List[dict] = []
@@ -369,20 +326,20 @@ class HaraDataService:
                 })
 
             docs_to_insert.append({
-                "project_id":              req.project_id,
-                "hara_study_id":           req.hara_study_id,
-                "hazard_id":               hazop_doc["hazard_id"],
-                "name":                    hazop_doc["name"],
-                "description":             hazop_doc.get("description"),
-                "severity":                hazop_doc.get("severity", "Medium"),
-                "upload_method":           "hazop_import",
-                "uploaded_by":             req.uploaded_by,
-                "source_hazop_study_id":   req.source_hazop_study_id,
-                "source_hazard_object_id": source_hazard_object_id,
-                "is_synced":               True,
+                "project_id":               req.project_id,
+                "hara_study_id":            req.hara_study_id,
+                "hazard_id":                hara_hazard_id,           # HARA-scoped sequential ID
+                "name":                     hazop_doc["name"],
+                "description":              hazop_doc.get("description"),
+                "severity":                 hazop_doc.get("severity", "Medium"),
+                "upload_method":            "hazop_import",
+                "uploaded_by":              req.uploaded_by,
+                "source_hazop_study_id":    req.source_hazop_study_id,
+                "source_hazard_object_id":  source_hazard_object_id,  # original HAZOP MongoDB _id for traceability
+                "is_synced":                True,
                 "function_guideword_links": links,
-                "created_at":              now,
-                "updated_at":              now,
+                "created_at":               now,
+                "updated_at":               now,
             })
 
         created = await self.hazard_repo.bulk_create(docs_to_insert)
@@ -413,11 +370,7 @@ class HaraDataService:
         docs = await self.hazard_repo.get_by_study(hara_study_id)
         return [self._hazard_to_response(d) for d in docs]
 
-    async def update_hazard(
-        self,
-        hazard_object_id: str,
-        data: HaraHazardUpdate,
-    ) -> HaraHazardResponse:
+    async def update_hazard(self, hazard_object_id: str, data: HaraHazardUpdate) -> HaraHazardResponse:
         updated = await self.hazard_repo.update(hazard_object_id, data)
         if not updated:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Hazard not found")

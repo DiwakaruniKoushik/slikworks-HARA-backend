@@ -16,8 +16,9 @@ async def trigger_hara_update_webhook(
     update_type: Literal[
         "architecture",
         "data_setup",
-        "mapping"
-        "general"
+        "mapping",
+        "risk_assessment",
+        "general",
         # More will be added here
     ],
     hara_id: Optional[str] = None,

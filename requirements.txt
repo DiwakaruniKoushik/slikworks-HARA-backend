@@ -40,3 +40,5 @@ huggingface-hub>=0.20.3
 supabase>=2.27.2
 supabase-auth>=2.27.2
 storage3>=2.27.2
+
+anthropic

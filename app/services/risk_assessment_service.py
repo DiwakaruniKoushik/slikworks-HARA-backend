@@ -1,0 +1,332 @@
+import asyncio
+import json
+import logging
+from typing import List, Optional
+import os
+
+import httpx
+from fastapi import HTTPException, status
+from motor.motor_asyncio import AsyncIOMotorDatabase
+from anthropic import AsyncAnthropic
+from app.config import settings
+
+
+from app.models.risk_assessment import (
+    ASILLevel,
+    ExposureLevel,
+    GenerateAllResponse,
+    RiskAssessmentCreate,
+    RiskAssessmentResponse,
+    RiskAssessmentUpdate,
+    compute_asil,
+)
+from app.repos.risk_assessment_repo import RiskAssessmentRepository
+
+logger = logging.getLogger(__name__)
+
+ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages"
+def get_anthropic_client() -> AsyncAnthropic:
+    if not settings.ANTHROPIC_API_KEY:
+        raise ValueError("ANTHROPIC_API_KEY environment variable is not set")
+    return AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
+
+# ── Prompt ────────────────────────────────────────────────────────────────────
+
+_SYSTEM_PROMPT = """You are an expert ISO 26262 functional safety engineer specialising in 
+Hazard Analysis and Risk Assessment (HARA). Your task is to analyse a hazard-scenario pair 
+and return a structured JSON object — nothing else, no markdown, no explanation.
+
+The exposure level and exposure rationale are already provided by the user — do NOT generate them.
+
+Output MUST be valid JSON matching this exact schema:
+{
+  "hazardous_event": "<concise description of what goes wrong in this scenario>",
+  "severity": "<S0|S1|S2|S3>",
+  "severity_rationale": "<1-2 sentences justifying the severity level>",
+  "controllability": "<C0|C1|C2|C3>",
+  "controllability_rationale": "<1-2 sentences justifying the controllability level>",
+  "safety_goal": "<The system shall ... safety goal statement>",
+  "safe_state": "<description of the safe state to be reached>"
+}
+
+ISO 26262 scale reminders:
+  Severity:        S0=no injuries, S1=light-moderate, S2=severe-life-threatening, S3=life-threatening/fatal
+  Controllability: C0=controllable, C1=simply controllable, C2=normally controllable, C3=difficult to control"""
+
+
+def _build_user_prompt(
+    hazard_id: str,
+    hazard_name: str,
+    hazard_description: str,
+    scenario_description: str,
+    exposure: str,
+    exposure_rationale: str,
+) -> str:
+    return f"""Hazard ID: {hazard_id}
+Hazard Name: {hazard_name}
+Hazard Description: {hazard_description or 'Not provided'}
+Operating Scenario: {scenario_description}
+
+User-provided Exposure Level: {exposure}
+User-provided Exposure Rationale: {exposure_rationale}
+
+Perform the HARA assessment for this hazard-scenario pair."""
+
+
+# ── Service ───────────────────────────────────────────────────────────────────
+
+class RiskAssessmentService:
+    def __init__(self, db: AsyncIOMotorDatabase):
+        self.repo          = RiskAssessmentRepository(db)
+        self.hazards_col   = db["hara_hazards"]
+        self.scenarios_col = db["hara_operating_scenarios"]
+        self.mappings_col  = db["hara_mappings"]
+
+    # ── Serialisation helper ──────────────────────────────────────────────────
+
+    def _to_response(self, assessment) -> RiskAssessmentResponse:
+        data = assessment.model_dump(by_alias=True)
+        if "_id" in data:
+            data["id"] = str(data.pop("_id"))
+        elif "id" in data and not isinstance(data["id"], str):
+            data["id"] = str(data["id"])
+        return RiskAssessmentResponse(**data)
+
+    # ── ASIL recompute helper ─────────────────────────────────────────────────
+
+    @staticmethod
+    def _recompute_asil(changes: dict, existing) -> dict:
+        e = changes.get("exposure")        or (existing.exposure        if existing else None)
+        s = changes.get("severity")        or (existing.severity        if existing else None)
+        c = changes.get("controllability") or (existing.controllability if existing else None)
+        if e and s and c:
+            changes["asil"] = compute_asil(e, s, c)
+        return changes
+
+    # ── AI generation for a single pair ──────────────────────────────────────
+
+    async def _generate_single(
+        self,
+        hara_study_id:        str,
+        hazard_id:            str,
+        hazard_name:          str,
+        hazard_description:   str,
+        scenario_id:          str,
+        scenario_description: str,
+        exposure:             ExposureLevel,
+        exposure_rationale:   str,
+        safety_goal_sequence: int,
+    ) -> RiskAssessmentResponse:
+        client = get_anthropic_client()
+        prompt = _build_user_prompt(
+            hazard_id, hazard_name, hazard_description,
+            scenario_description, exposure, exposure_rationale,
+        )
+
+        message = await client.messages.create(
+            model="claude-sonnet-4-20250514",
+            max_tokens=1024,
+            system=_SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": prompt}],
+        )
+
+        raw = message.content[0].text.strip()
+        if raw.startswith("```"):
+            raw = raw.split("```")[1]
+            if raw.startswith("json"):
+                raw = raw[4:]
+        ai_data = json.loads(raw)
+
+        s = ai_data.get("severity")
+        c = ai_data.get("controllability")
+
+        # ASIL computed from user-provided exposure + AI-predicted S and C
+        asil: Optional[ASILLevel] = compute_asil(exposure, s, c) if (s and c) else None
+
+        sg_id    = f"SG-{safety_goal_sequence:03d}"
+        existing = await self.repo.get_by_hazard_scenario(hara_study_id, hazard_id, scenario_id)
+
+        changes = {
+            # Exposure fields come from the user — not overwritten by AI
+            "exposure":                  exposure,
+            "exposure_rationale":        exposure_rationale,
+            # AI-generated fields
+            "hazardous_event":           ai_data.get("hazardous_event"),
+            "severity":                  s,
+            "severity_rationale":        ai_data.get("severity_rationale"),
+            "controllability":           c,
+            "controllability_rationale": ai_data.get("controllability_rationale"),
+            "asil":                      asil,
+            "safety_goal":               ai_data.get("safety_goal"),
+            "safety_goal_id":            sg_id,
+            "safe_state":                ai_data.get("safe_state"),
+            "is_generated":              True,
+        }
+
+        if existing:
+            updated = await self.repo.update_fields(str(existing.id), changes)
+            return self._to_response(updated)
+        else:
+            create_data = RiskAssessmentCreate(
+                hara_study_id=hara_study_id,
+                hazard_id=hazard_id,
+                scenario_id=scenario_id,
+                **changes,
+            )
+            created = await self.repo.create(create_data)
+            return self._to_response(created)
+
+    # ── Generate all ──────────────────────────────────────────────────────────
+
+    async def generate_all(self, hara_study_id: str) -> GenerateAllResponse:
+        # 1. Load hazards
+        hazard_docs = await self.hazards_col.find(
+            {"hara_study_id": hara_study_id}
+        ).to_list(length=None)
+        print(f"🔍 Hazards found: {len(hazard_docs)}")
+
+        if not hazard_docs:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="No hazards found. Add hazards before generating risk assessments.",
+            )
+
+        # 2. Load mappings → hazard_id: [scenario_ids]
+        mapping_docs = await self.mappings_col.find(
+            {"hara_study_id": hara_study_id}
+        ).to_list(length=None)
+        print(f"🔍 Mappings found: {len(mapping_docs)}")
+
+
+        hazard_to_scenarios: dict[str, list[str]] = {}
+        for m in mapping_docs:
+            hid = m.get("hazard_id")
+            for sid in m.get("operating_scenario_ids", []):
+                hazard_to_scenarios.setdefault(hid, []).append(str(sid))
+        print(f"🔍 hazard_to_scenarios: {hazard_to_scenarios}")
+        # 3. Load scenarios
+        scenario_docs = await self.scenarios_col.find(
+            {"hara_study_id": hara_study_id}
+        ).to_list(length=None)
+        print(f"🔍 Scenarios found: {len(scenario_docs)}")
+        print(f"🔍 scenario_map keys (first 3): {list({str(s['_id']): s for s in scenario_docs}.keys())[:3]}")
+        scenario_map = {str(s["_id"]): s for s in scenario_docs}
+
+        next_sg          = await self.repo.get_next_safety_goal_sequence(hara_study_id)
+        sg_counter       = next_sg
+        tasks            = []
+        skipped          = 0
+        missing_exposure = 0
+
+        for hazard in hazard_docs:
+            mongo_id     = str(hazard["_id"])
+            scenario_ids = hazard_to_scenarios.get(mongo_id, [])
+            hid          = hazard.get("hazard_id") or mongo_id
+            print(f"🔍 Hazard mongo_id={mongo_id}, matched={len(scenario_ids)} scenarios")
+
+            for sid in scenario_ids:
+                scenario = scenario_map.get(sid)
+                if not scenario:
+                    continue
+
+                existing = await self.repo.get_by_hazard_scenario(hara_study_id, hid, sid)
+
+                # Skip already-generated pairs
+                if existing and existing.is_generated:
+                    skipped += 1
+                    continue
+
+                # Exposure is stored on the operating scenario document
+                exposure           = scenario.get("exposure")
+                exposure_rationale = scenario.get("exposure_rationale")
+                print(f"🔍 Pair {hid}/{sid}: exposure={exposure}, existing={existing is not None}")
+                
+                if not exposure:
+                    logger.warning(f"⚠️ Skipping {hid}/{sid} — exposure not set by user")
+                    missing_exposure += 1
+                    continue
+
+                tasks.append((
+                    hara_study_id,
+                    hid,
+                    hazard.get("name", ""),
+                    hazard.get("description", ""),
+                    sid,
+                    scenario.get("description", ""),
+                    exposure,
+                    exposure_rationale or "",
+                    sg_counter,
+                ))
+                sg_counter += 1
+        print(f"🔍 Final — tasks={len(tasks)}, skipped={skipped}, missing_exposure={missing_exposure}")
+
+        if not tasks:
+            existing_all = await self.repo.get_by_study(hara_study_id)
+            return GenerateAllResponse(
+                generated=0,
+                skipped=skipped,
+                failed=0,
+                missing_exposure=missing_exposure,
+                results=[self._to_response(r) for r in existing_all],
+            )
+
+        # 4. Run AI calls in parallel
+        async def _safe_generate(args):
+            try:
+                return await self._generate_single(*args), None
+            except Exception as exc:
+                logger.error(f"❌ Generation failed for {args[1]}/{args[4]}: {exc}")
+                print(f"❌ GENERATION ERROR: {exc}")   # ← add this
+                import traceback
+                traceback.print_exc()          
+                return None, str(exc)
+
+        raw_results = await asyncio.gather(*[_safe_generate(t) for t in tasks])
+
+        generated_items = []
+        failed_count    = 0
+        for result, err in raw_results:
+            if err:
+                failed_count += 1
+            else:
+                generated_items.append(result)
+
+        all_assessments = await self.repo.get_by_study(hara_study_id)
+
+        return GenerateAllResponse(
+            generated=len(generated_items),
+            skipped=skipped,
+            failed=failed_count,
+            missing_exposure=missing_exposure,
+            results=[self._to_response(r) for r in all_assessments],
+        )
+
+    # ── CRUD ──────────────────────────────────────────────────────────────────
+
+    async def get_all(self, hara_study_id: str) -> List[RiskAssessmentResponse]:
+        assessments = await self.repo.get_by_study(hara_study_id)
+        return [self._to_response(a) for a in assessments]
+
+    async def update(
+        self, assessment_id: str, data: RiskAssessmentUpdate
+    ) -> RiskAssessmentResponse:
+        existing = await self.repo.get_by_id(assessment_id)
+        if not existing:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Risk assessment not found",
+            )
+
+        changes = {k: v for k, v in data.model_dump().items() if v is not None}
+        changes = self._recompute_asil(changes, existing)
+
+        updated = await self.repo.update_fields(assessment_id, changes)
+        return self._to_response(updated)
+
+    async def delete(self, assessment_id: str) -> dict:
+        if not await self.repo.delete(assessment_id):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Risk assessment not found",
+            )
+        return {"message": "Risk assessment deleted successfully"}
