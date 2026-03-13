@@ -8,7 +8,8 @@ import io
 import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
-
+from app.repos.hara_mapping_repo import HaraMappingRepository
+from app.repos.risk_assessment_repo import RiskAssessmentRepository
 import pandas as pd
 from bson import ObjectId
 from fastapi import HTTPException, status
@@ -30,7 +31,9 @@ from app.models.hara_data import (
 from app.repos.hara_data_repo import (
     HaraHazardRepository,
     OperatingScenarioRepository,
+
 )
+from app.repos.hara_mapping_repo import HaraMappingRepository
 
 logger = logging.getLogger(__name__)
 
@@ -218,10 +221,15 @@ class HaraDataService:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Operating scenario not found")
         return self._os_to_response(updated)
 
-    async def delete_scenario(self, scenario_id: str) -> dict:
+    async def delete_scenario(self, scenario_id: str, hara_study_id: str) -> dict:
         deleted = await self.os_repo.delete(scenario_id)
         if not deleted:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Operating scenario not found")
+
+        # Cascade: remove OS from mappings and risk assessments for this scenario
+        await HaraMappingRepository(self.db).remove_os_from_all_mappings(hara_study_id, scenario_id)
+        await RiskAssessmentRepository(self.db).delete_by_scenario(hara_study_id, scenario_id)
+
         return {"success": True, "message": "Operating scenario deleted"}
 
     # =========================================================================
@@ -376,8 +384,15 @@ class HaraDataService:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Hazard not found")
         return self._hazard_to_response(updated)
 
-    async def delete_hazard(self, hazard_object_id: str) -> dict:
+    async def delete_hazard(self, hazard_object_id: str, hara_study_id: str) -> dict:
+        doc = await self.hazard_repo.get_by_id(hazard_object_id)
         deleted = await self.hazard_repo.delete(hazard_object_id)
         if not deleted:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Hazard not found")
+
+    # Cascade: remove mapping and risk assessments for this hazard
+        await HaraMappingRepository(self.db).delete_by_hazard(hara_study_id, hazard_object_id)
+        if doc:
+            await RiskAssessmentRepository(self.db).delete_by_hazard(hara_study_id, doc.hazard_id)
+
         return {"success": True, "message": "Hazard deleted"}

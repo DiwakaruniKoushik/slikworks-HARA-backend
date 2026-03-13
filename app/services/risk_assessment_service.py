@@ -18,9 +18,12 @@ from app.models.risk_assessment import (
     RiskAssessmentCreate,
     RiskAssessmentResponse,
     RiskAssessmentUpdate,
+    AddRiskAssessmentCommentRequest,
+    RiskAssessmentCommentInDB,
     compute_asil,
 )
 from app.repos.risk_assessment_repo import RiskAssessmentRepository
+
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +108,31 @@ class RiskAssessmentService:
 
     # ── AI generation for a single pair ──────────────────────────────────────
 
+    async def add_comment(
+        self, assessment_id: str, data: AddRiskAssessmentCommentRequest
+    ) -> RiskAssessmentResponse:
+        existing = await self.repo.get_by_id(assessment_id)
+        if not existing:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Risk assessment not found")
+        comment = RiskAssessmentCommentInDB(
+            user_id= data.user_id,
+            user_name=data.user_name,
+            text=data.text,
+            parent_id=data.parent_id
+        )
+        updated = await self.repo.add_comment(assessment_id, comment)
+        return self._to_response(updated)
+    
+    async def update_comments(
+        self, assessment_id: str, comments: list
+    ) -> RiskAssessmentResponse:
+        existing = await self.repo.get_by_id(assessment_id)
+        if not existing: 
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Risk assessment not found")
+        serialized = [c.model_dump() if hasattr(c, "model_dump") else c for c in comments]
+        updated = await self.repo.update_comments(assessment_id, serialized)
+        return self._to_response(updated)
+    
     async def _generate_single(
         self,
         hara_study_id:        str,

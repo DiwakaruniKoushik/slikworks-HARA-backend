@@ -3,8 +3,8 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from bson import ObjectId
-from typing import List
-
+from typing import List, Literal
+from pydantic import BaseModel, Field, ConfigDict
 from app.deps import get_db
 from app.models.hara_mappings import (
     HaraMappingCreate, 
@@ -13,6 +13,7 @@ from app.models.hara_mappings import (
 )
 from app.repos.hara_mapping_repo import HaraMappingRepository
 from app.utils.webhook_helper import trigger_hara_update_webhook
+from app.services.hara_locks import hazard_lock_manager
 
 router = APIRouter()
 
@@ -157,3 +158,78 @@ async def delete_mapping(
     return {"success": True, "message": "Mapping deleted"}
     
     
+# =============================================================================
+# HAZARD LOCK MODELS AND GET POST REQUESTS
+# =============================================================================
+
+class HazardLockRequest(BaseModel):
+    project_id: str = Field(..., alias="projectId")
+    user_id: str = Field(...,alias="userId")
+    session_id: str = Field(..., alias="sessionId")
+    action: Literal["acquire","release","heartbeat"] = Field(...,alias="action")
+    model_config = ConfigDict(populate_by_name = True)
+    
+# POST REQUEST
+
+@router.post(
+    "/{hara_study_id}/hazards/{hazard_id}/lock",
+    summary="Acquire, release, or heartbeat a hazard mapping lock",
+)
+async def hazard_lock(
+    hara_study_id: str,
+    hazard_id:     str,
+    data:          HazardLockRequest
+):
+    if data.action in ("acquire","heartbeat"):
+        success = hazard_lock_manager.acquire(
+            hara_id=hara_study_id,
+            hazard_id=hazard_id,
+            user_id=data.user_id,
+            session_id=data.session_id
+        )
+        if not success:
+            existing = hazard_lock_manager.get_lock(hara_study_id,hazard_id)
+            return {
+                "success": False,
+                "lockedBy": existing["userId"] if existing else None
+            }
+        
+        await trigger_hara_update_webhook(
+            project_id=data.project_id,
+            user_email=data.user_id,
+            update_type="hazard_locked",
+            hara_id=hara_study_id,
+            metadata={
+                "hazardId": hazard_id,
+                "lockedBy": data.user_id,
+                "sessionId": data.session_id
+            },
+        )
+        
+        return {"success": True}
+
+    # action == "release"
+    released = hazard_lock_manager.release(
+        hara_id=hara_study_id,
+        hazard_id=hazard_id,
+        user_id=data.user_id,
+    )
+    
+    if released:
+        await trigger_hara_update_webhook(
+            project_id=data.project_id,
+            user_email=data.user_id,
+            update_type="hazard_unlocked",
+            hara_id=hara_study_id,
+            metadata={
+                "hazardId": hazard_id
+            },
+        )
+        
+    return {"success": released}
+
+@router.get("/{hara_study_id}/locks", 
+            summary= "Get all active hazard locks for a HARA study")
+async def get_study_locks(hara_study_id: str):
+    locks = hazard_lock_manager.get_all_locks_for_study(hara_id=hara_study_id)
+    return {"locks": locks}

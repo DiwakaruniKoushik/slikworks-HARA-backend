@@ -18,6 +18,8 @@ async def trigger_hara_update_webhook(
         "data_setup",
         "mapping",
         "risk_assessment",
+        "hazard_locked",
+        "hazard_unlocked",
         "general",
         # More will be added here
     ],

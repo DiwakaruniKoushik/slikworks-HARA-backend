@@ -80,3 +80,12 @@ class HaraMappingRepository:
             "hara_study_id": hara_study_id
         })
         return result.deleted_count
+    
+    async def remove_os_from_all_mappings(self, hara_study_id: str, os_id: str) -> int:
+        """Remove a deleted OS ID from every mapping in the study"""
+        result = await self.col.update_many(
+            {"hara_study_id": hara_study_id, "operating_scenarios_id": os_id},
+            {"$pull": {"operating_scenario_ids": os_id}}
+        )
+        return result.modified_count
+    

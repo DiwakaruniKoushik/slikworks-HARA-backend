@@ -43,7 +43,7 @@ class PyObjectId(ObjectId):
 ExposureLevel = Literal["E0", "E1", "E2", "E3", "E4"]
 
 # How the record entered the system
-UploadMethod = Literal["manual", "excel", "hazop_import"]
+UploadMethod = Literal["manual", "excel", "hazop_import","image"]
 
 _DB_CONFIG = ConfigDict(
     populate_by_name=True,

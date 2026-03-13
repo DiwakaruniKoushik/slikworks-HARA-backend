@@ -3,7 +3,7 @@ from bson import ObjectId
 from typing import Optional, List
 from datetime import datetime
 
-from app.models.risk_assessment import RiskAssessmentInDB, RiskAssessmentCreate
+from app.models.risk_assessment import RiskAssessmentInDB, RiskAssessmentCreate, RiskAssessmentCommentInDB
 
 
 
@@ -38,6 +38,35 @@ class RiskAssessmentRepository:
         )
         
         return await self.get_by_id(assessment_id)
+    
+    async def add_comment(
+        self, assessment_id: str, comment: RiskAssessmentCommentInDB
+    ) -> Optional[RiskAssessmentInDB]:
+        if not ObjectId.is_valid(assessment_id):
+            return None
+        result = await self.collection.find_one_and_update(
+            {"_id": ObjectId(assessment_id)},
+            {
+                "$push": {"comments": comment.model_dump()},
+                "$set" : {"updated-at": datetime.utcnow()},    
+            },
+            return_document = True,
+        )
+        return self._to_model(result) if result else None
+    
+    async def update_comments(
+        self, assessment_id: str, comments: List[dict]
+    ) -> Optional[RiskAssessmentInDB]:
+        if not ObjectId.is_valid(assessment_id):
+            return None
+        result = await self.collection.find_one_and_update(
+            {"_id": ObjectId(assessment_id)},
+            {
+                "$set": {"comments": comments, "updated_at": datetime.utcnow()}
+            },
+            return_document=True
+        )
+        return self._to_model(result) if result else None
     
     async def delete(self, assessment_id: str) -> bool:
         if not ObjectId.is_valid(assessment_id):
@@ -99,3 +128,17 @@ class RiskAssessmentRepository:
         
         return max(numbers) + 1 if numbers else 1
     
+    
+    async def delete_by_hazard(self, hara_study_id: str, hazard_id: str) -> int:
+        result = await self.collection.delete_many({
+            "hara_study_id": hara_study_id,
+            "hazard_id":     hazard_id,
+        })
+        return result.deleted_count
+
+    async def delete_by_scenario(self, hara_study_id: str, scenario_id: str) -> int:
+        result = await self.collection.delete_many({
+            "hara_study_id": hara_study_id,
+            "scenario_id":   scenario_id,
+        })
+        return result.deleted_count

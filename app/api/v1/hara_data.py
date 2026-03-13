@@ -223,7 +223,7 @@ async def delete_scenario(
 ):
     svc    = HaraDataService(db)
     doc    = await svc.os_repo.get_by_id(scenario_id)
-    result = await svc.delete_scenario(scenario_id)
+    result = await svc.delete_scenario(scenario_id, hara_study_id)
     if doc:
         await _webhook(doc.project_id, updated_by, hara_study_id,
                        metadata={"changeType": "operating_scenario_delete", "scenarioId": scenario_id})
@@ -373,7 +373,7 @@ async def delete_hazard(
 ):
     svc    = HaraDataService(db)
     doc    = await svc.hazard_repo.get_by_id(hazard_object_id)
-    result = await svc.delete_hazard(hazard_object_id)
+    result = await svc.delete_hazard(hazard_object_id, hara_study_id)
     if doc:
         await _webhook(doc.project_id, updated_by, hara_study_id,
                        metadata={"changeType": "hazard_delete", "hazardId": hazard_object_id})

@@ -1,5 +1,5 @@
-from pydantic import BaseModel, Field, ConfigDict, GetCoreSchemaHandler
-from typing import Optional, Any, Literal
+from pydantic import BaseModel, Field, ConfigDict, GetCoreSchemaHandler, model_validator
+from typing import Optional, Any, Literal,List
 from datetime import datetime
 from bson import ObjectId
 from pydantic_core import core_schema
@@ -64,6 +64,39 @@ def compute_asil(
 
 
 # ── Models ────────────────────────────────────────────────────────────────────
+#---------- Comment Models-------------------------------------
+
+class RiskAssessmentCommentBase(BaseModel):
+    user_id: str
+    user_name: str
+    text: str
+    parent_id: Optional[str] = None
+    
+class RiskAssessmentCommentInDB(RiskAssessmentCommentBase):
+    id: str = Field(default_factory=lambda: str(ObjectId()))
+    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    edited_at: Optional[datetime] = None
+    
+class RiskAssessmentCommentResponse(BaseModel):
+    id:        str
+    user_id:   str                = Field(..., serialization_alias="userId")
+    user_name: str                = Field(..., serialization_alias="userName")
+    text:      str
+    timestamp: datetime
+    parent_id: Optional[str]      = Field(None, serialization_alias="parentId")
+    edited_at: Optional[datetime] = Field(None, serialization_alias="editedAt")
+
+    model_config = ConfigDict(
+        populate_by_name=True,
+        serialize_by_alias=True,
+    )
+    
+class AddRiskAssessmentCommentRequest(BaseModel):
+    user_id: str
+    user_name: str
+    text: str
+    parent_id: Optional[str] = None
+
 
 class RiskAssessmentBase(BaseModel):
     hara_study_id:              str
@@ -103,8 +136,23 @@ class RiskAssessmentUpdate(BaseModel):
 
 class RiskAssessmentInDB(RiskAssessmentBase):
     id:         Optional[PyObjectId] = Field(default=None, alias="_id")
+    comments:   List[RiskAssessmentCommentInDB] = Field(default_factory=list)
     created_at: datetime             = Field(default_factory=datetime.utcnow)
     updated_at: datetime             = Field(default_factory=datetime.utcnow)
+
+    @model_validator(mode="before")
+    @classmethod
+    def coerce_comments(cls, values):
+        if isinstance(values, dict) and "comments" in values:
+            raw = values["comments"]
+            coerced = []
+            for c in (raw or []):
+                if isinstance(c, dict):
+                    coerced.append(RiskAssessmentCommentInDB(**c))
+                else:
+                    coerced.append(c)
+            values["comments"] = coerced
+        return values
 
     model_config = ConfigDict(
         populate_by_name=True,
@@ -134,6 +182,7 @@ class RiskAssessmentResponse(BaseModel):
     safety_goal_id:             Optional[str]                = None
     safe_state:                 Optional[str]                = None
     is_generated:               bool
+    comments:      List[RiskAssessmentCommentResponse] = Field(default_factory=list)
     created_at:                 datetime
     updated_at:                 datetime
 
@@ -161,3 +210,5 @@ class GenerateAllResponse(BaseModel):
     failed:           int
     missing_exposure: int   # pairs skipped because user has not set exposure yet
     results:          list[RiskAssessmentResponse]
+    
+    
