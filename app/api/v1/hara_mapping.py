@@ -89,7 +89,6 @@ async def get_mappings(
     "/{hara_study_id}/mappings",
     response_model=HaraMappingResponse,
     status_code=status.HTTP_200_OK,
-    summary="Create or update the OS mapping for a hazard",
 )
 async def upsert_mapping(
     hara_study_id: str,
@@ -102,8 +101,24 @@ async def upsert_mapping(
             detail="hara_study_id in URL and body do not match",
         )
 
-    repo   = HaraMappingRepository(db)
+    repo = HaraMappingRepository(db)
+
+    # ── Find removed OS IDs before upserting ──────────────────────────────────
+    existing = await repo.get_by_hazard(hara_study_id, data.hazard_id)
+    old_os_ids = set(existing.operating_scenario_ids) if existing else set()
+    new_os_ids = set(data.operating_scenario_ids)
+    removed_os_ids = old_os_ids - new_os_ids
+
+    # ── Upsert the mapping ────────────────────────────────────────────────────
     result = await repo.upsert(data)
+
+    # ── Delete assessments for removed OS-hazard pairs ────────────────────────
+    if removed_os_ids:
+        await db["hara_risk_assessments"].delete_many({
+            "hara_study_id": hara_study_id,
+            "hazard_id":     data.hazard_id,
+            "scenario_id":   {"$in": list(removed_os_ids)},
+        })
 
     user_email = await _get_user_email(data.updated_by, db)
     await _webhook(
@@ -111,15 +126,13 @@ async def upsert_mapping(
         user_email=user_email,
         hara_study_id=hara_study_id,
         metadata={
-            "changeType":            "mapping_update",
-            "hazardId":              data.hazard_id,
-            "operatingScenarioIds":  data.operating_scenario_ids,
+            "changeType":           "mapping_update",
+            "hazardId":             data.hazard_id,
+            "operatingScenarioIds": data.operating_scenario_ids,
         },
     )
 
     return _to_response(result)
-
-
 # =============================================================================
 # DELETE MAPPING FOR A HAZARD
 # DELETE /api/v1/hara/{hara_study_id}/mappings/{hazard_id}
@@ -127,20 +140,23 @@ async def upsert_mapping(
 # Removes all OS links for the given hazard.
 # =============================================================================
 
-@router.delete(
-    "/{hara_study_id}/mappings/{hazard_id}",
-    summary="Remove all OS mappings for a hazard",
-)
+@router.delete("/{hara_study_id}/mappings/{hazard_id}")
 async def delete_mapping(
     hara_study_id: str,
     hazard_id:     str,
-    project_id:    str  = Query(...),
-    updated_by:    str  = Query(default="system"),
+    project_id:    str = Query(...),
+    updated_by:    str = Query(default="system"),
     db:            AsyncIOMotorDatabase = Depends(get_db),
 ):
     repo    = HaraMappingRepository(db)
-    deleted = await repo.delete_by_hazard(hara_study_id, hazard_id)
 
+    # ── Delete all assessments for this hazard before removing mapping ────────
+    await db["hara_risk_assessments"].delete_many({
+        "hara_study_id": hara_study_id,
+        "hazard_id":     hazard_id,
+    })
+
+    deleted = await repo.delete_by_hazard(hara_study_id, hazard_id)
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -155,8 +171,7 @@ async def delete_mapping(
         metadata={"changeType": "mapping_delete", "hazardId": hazard_id},
     )
 
-    return {"success": True, "message": "Mapping deleted"}
-    
+    return {"success": True, "message": "Mapping deleted"}    
     
 # =============================================================================
 # HAZARD LOCK MODELS AND GET POST REQUESTS
