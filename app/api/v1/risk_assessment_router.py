@@ -69,7 +69,10 @@ async def update_risk_assessment(
         user_email=updated_by,
         update_type="risk_assessment",
         hara_id=hara_study_id,
-        metadata={"changeType": "update"},
+        metadata={"changeType": "update",
+                  "hazardId": result.hazard_id,
+                  "scenarioId": result.scenario_id,
+                  },
     )
     
     return result
