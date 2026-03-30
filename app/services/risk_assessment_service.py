@@ -78,14 +78,24 @@ ISO 26262 scale reminders:
 Severity:        
 S0=no injuries, 
 S1=light-moderate (e.g. Bumps with roadside infrastructure, Pushing over roadside post, fence, etc., Light grazing damage, Damage entering/ exiting parking space, Leaving the road without collision or rollover), 
-S2=severe-life-threatening (e.g. -  Side impact with a narrow stationary object, e.g. passenger car crashing into a tree (impact to passenger cell) with very low speed, Rear/front collision with another passenger car with very low speed, Front collision (e.g. rear-ending another vehicle, semi-trailer,  etc.) without passenger compartment deformation), 
+S2=severe-life-threatening (e.g. Side impact with a narrow stationary object, e.g. passenger car crashing into a tree (impact to passenger cell) with very low speed, Rear/front collision with another passenger car with very low speed, Front collision (e.g. rear-ending another vehicle, semi-trailer, etc.) without passenger compartment deformation), 
 S3=life-threatening/fatal (e.g. Side impact with a narrow stationary object, e.g. passenger car crashing into a tree (impact to passenger cell) with medium speed, Rear/front collision with another vehicle with medium speed, Front collision (e.g. rear-ending another vehicle, semi-trailer, etc.) with passenger compartment deformation)
+
 Controllability: 
-C0=controllable (Controllable in general) , 
-C1=simply controllable (More than 99% of the average drivers or other traffic par ticipants are able to avoid harm), 
-C2=normally controllable (Between 90% an 99% of the average drivers or other traffic par ticipants are able to avoid harm), 
-C3=difficult to control (Less than 90% of the average drivers or other traffic par ticipants are able to avoid harm)
-"""
+C0=controllable (Controllable in general), 
+C1=simply controllable (More than 99% of the average drivers or other traffic participants are able to avoid harm), 
+C2=normally controllable (Between 90% and 99% of the average drivers or other traffic participants are able to avoid harm), 
+C3=difficult to control (Less than 90% of the average drivers or other traffic participants are able to avoid harm)
+
+When vehicle information is provided, use it to inform your severity rating:
+- A heavier or faster vehicle (e.g. heavy duty truck, high max speed) increases harm potential — lean toward higher severity.
+- Always justify how vehicle parameters influenced your severity rating in severity_rationale.
+
+When automation type is provided, use it to inform your controllability rating:
+- "Driver in car - non-autonomous": full driver authority, standard controllability reasoning applies.
+- "Driver in car - autonomous": driver may be out of the loop or have degraded situational awareness — lean toward C2 or C3 unless the scenario strongly justifies otherwise.
+- "Driver not in car - autonomous": no human override is possible — this strongly weighs toward C3 for most hazardous events. Only rate below C3 if the scenario provides a specific technical justification.
+- Always reference the automation type in controllability_rationale."""
 
 
 def _build_user_prompt(
@@ -95,7 +105,30 @@ def _build_user_prompt(
     scenario_description: str,
     exposure: str,
     exposure_rationale: str,
+    vehicle_info: dict,
+    automation_type: str,
 ) -> str:
+    vehicle_block = ""
+    if vehicle_info:
+        lines = []
+        if vehicle_info.get("vehicle_type"):
+            lines.append(f"  Vehicle Type: {vehicle_info['vehicle_type']}")
+        if vehicle_info.get("max_speed") is not None:
+            lines.append(f"  Max Speed: {vehicle_info['max_speed']} km/h")
+        if vehicle_info.get("max_acceleration") is not None:
+            lines.append(f"  Max Acceleration: {vehicle_info['max_acceleration']} m/s²")
+        if vehicle_info.get("max_deceleration") is not None:
+            lines.append(f"  Max Deceleration: {vehicle_info['max_deceleration']} m/s²")
+        if vehicle_info.get("max_steering_angle") is not None:
+            lines.append(f"  Max Steering Angle: {vehicle_info['max_steering_angle']}°")
+        if lines:
+            vehicle_block = "\nVehicle Information:\n" + "\n".join(lines)
+
+    automation_block = ""
+    if automation_type:
+        automation_block = f"\nVehicle Automation Type: {automation_type}"
+    
+    
     return f"""Hazard ID: {hazard_id}
 Hazard Name: {hazard_name}
 Hazard Description: {hazard_description or 'Not provided'}
@@ -103,6 +136,7 @@ Operating Scenario: {scenario_description}
 
 User-provided Exposure Level: {exposure}
 User-provided Exposure Rationale: {exposure_rationale}
+{vehicle_block}{automation_block}
 
 Perform the HARA assessment for this hazard-scenario pair."""
 
@@ -115,6 +149,7 @@ class RiskAssessmentService:
         self.hazards_col   = db["hara_hazards"]
         self.scenarios_col = db["hara_operating_scenarios"]
         self.mappings_col  = db["hara_mappings"]
+        self.studies_col = db["hara_vehicle_info"]
 
     # ── Serialisation helper ──────────────────────────────────────────────────
 
@@ -175,11 +210,14 @@ class RiskAssessmentService:
         exposure:             ExposureLevel,
         exposure_rationale:   str,
         safety_goal_sequence: int,
+        vehicle_info:         dict,
+        automation_type:      str,
     ) -> RiskAssessmentResponse:
         client = get_anthropic_client()
         prompt = _build_user_prompt(
             hazard_id, hazard_name, hazard_description,
             scenario_description, exposure, exposure_rationale,
+            vehicle_info, automation_type
         )
 
         message = await client.messages.create(
@@ -270,7 +308,13 @@ class RiskAssessmentService:
         print(f"🔍 Scenarios found: {len(scenario_docs)}")
         print(f"🔍 scenario_map keys (first 3): {list({str(s['_id']): s for s in scenario_docs}.keys())[:3]}")
         scenario_map = {str(s["_id"]): s for s in scenario_docs}
+        # hara_study    = await self.studies_col.find_one({"_id": ObjectId(hara_study_id)})
+        # vehicle_info  = hara_study.get("vehicle_info") or {}
+        # automation_type = vehicle_info.get("automation_type", "")
 
+        vehicle_info_doc = await self.studies_col.find_one({"hara_study_id": hara_study_id})
+        vehicle_info     = vehicle_info_doc or {}
+        automation_type  = vehicle_info.get("automation_type", "")
         next_sg          = await self.repo.get_next_safety_goal_sequence(hara_study_id)
         sg_counter       = next_sg
         tasks            = []
@@ -315,6 +359,8 @@ class RiskAssessmentService:
                     exposure,
                     exposure_rationale or "",
                     sg_counter,
+                    vehicle_info,
+                    automation_type,
                 ))
                 sg_counter += 1
         print(f"🔍 Final — tasks={len(tasks)}, skipped={skipped}, missing_exposure={missing_exposure}")

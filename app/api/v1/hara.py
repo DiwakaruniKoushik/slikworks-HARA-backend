@@ -82,7 +82,6 @@ async def create_hara_study(
     doc = {
         "project_id":   project_id,
         "name":         data.name,
-        "architecture": {"diagrams": []},
         "status":       "draft",
         "version":      1,
         "created_at":   now,
@@ -136,40 +135,57 @@ async def get_hara_study(
     if not hara:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="HARA study not found")
 
-    arch_cursor = db.hara_architectures.find({"hara_study_id": hara_id}).sort("uploaded_at", -1)
-    diagrams = [
-        {
-            "id":          str(a["_id"]),
-            "projectId":   a["project_id"],
-            "haraStudyId": a["hara_study_id"],
-            "filename":    a["filename"],
-            "fileType":    a["file_type"],
-            "fileSize":    a["file_size"],
-            "uploadedBy":  a["uploaded_by"],
-            "isVisible":   a.get("is_visible", False),
-            "uploadedAt":  a["uploaded_at"],
-            "updatedAt":   a.get("updated_at", a["uploaded_at"]),
-        }
-        async for a in arch_cursor
-    ]
+    # arch_cursor = db.hara_architectures.find({"hara_study_id": hara_id}).sort("uploaded_at", -1)
+    # diagrams = [
+    #     {
+    #         "id":          str(a["_id"]),
+    #         "projectId":   a["project_id"],
+    #         "haraStudyId": a["hara_study_id"],
+    #         "filename":    a["filename"],
+    #         "fileType":    a["file_type"],
+    #         "fileSize":    a["file_size"],
+    #         "uploadedBy":  a["uploaded_by"],
+    #         "isVisible":   a.get("is_visible", False),
+    #         "uploadedAt":  a["uploaded_at"],
+    #         "updatedAt":   a.get("updated_at", a["uploaded_at"]),
+    #     }
+    #     async for a in arch_cursor
+    # ]
 
-    if len(diagrams) > 1:
-        for old in diagrams[1:]:
-            await db.hara_architectures.delete_one({"_id": ObjectId(old["id"])})
-        diagrams = [diagrams[0]]
+    # if len(diagrams) > 1:
+    #     for old in diagrams[1:]:
+    #         await db.hara_architectures.delete_one({"_id": ObjectId(old["id"])})
+    #     diagrams = [diagrams[0]]
+
+    # return {
+    #     "id":        str(hara["_id"]),
+    #     "projectId": hara["project_id"],
+    #     "name":      hara["name"],
+    #     "architecture": {
+    #         "diagrams":         diagrams,
+    #         "visibleDiagramId": diagrams[0]["id"] if diagrams else None,
+    #     },
+    #     "status":    hara.get("status", "draft"),
+    #     "version":   hara.get("version", 1),
+    #     "createdAt": hara["created_at"],
+    #     "updatedAt": hara["updated_at"],
+    # }
+    
+    vehicle_info_doc = await db.hara_vehicle_info.find_one({"hara_study_id": hara_id})
+    vehicle_info = None
+    if vehicle_info_doc:
+        vehicle_info_doc["id"] = str(vehicle_info_doc.pop("_id"))
+        vehicle_info = vehicle_info_doc
 
     return {
-        "id":        str(hara["_id"]),
-        "projectId": hara["project_id"],
-        "name":      hara["name"],
-        "architecture": {
-            "diagrams":         diagrams,
-            "visibleDiagramId": diagrams[0]["id"] if diagrams else None,
-        },
-        "status":    hara.get("status", "draft"),
-        "version":   hara.get("version", 1),
-        "createdAt": hara["created_at"],
-        "updatedAt": hara["updated_at"],
+        "id":          str(hara["_id"]),
+        "projectId":   hara["project_id"],
+        "name":        hara["name"],
+        "vehicleInfo": vehicle_info,
+        "status":      hara.get("status", "draft"),
+        "version":     hara.get("version", 1),
+        "createdAt":   hara["created_at"],
+        "updatedAt":   hara["updated_at"],
     }
 
 
@@ -204,7 +220,8 @@ async def delete_hara_study(
     project_id = hara["project_id"]
     user_email = await _get_user_email(mongo_user_id, db)
 
-    await db.hara_architectures.delete_many({"hara_study_id": hara_id})
+    # await db.hara_architectures.delete_many({"hara_study_id": hara_id})
+    await db.hara_vehicle_info.delete_many({"hara_study_id": hara_id})
     await db.hara_operating_scenarios.delete_many({"hara_study_id": hara_id})  # ← add
     await db.hara_hazards.delete_many({"hara_study_id": hara_id})              # ← add
     await db.hara_studies.delete_one({"_id": ObjectId(hara_id)})

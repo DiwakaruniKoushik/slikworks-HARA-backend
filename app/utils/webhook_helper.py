@@ -14,7 +14,7 @@ async def trigger_hara_update_webhook(
     project_id: str,
     user_email: str,
     update_type: Literal[
-        "architecture",
+        "vehicle_information",
         "data_setup",
         "mapping",
         "risk_assessment",
