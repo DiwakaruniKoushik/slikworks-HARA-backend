@@ -114,7 +114,8 @@ class RiskAssessmentBase(BaseModel):
     safety_goal_id:             Optional[str]                = None   # SG-001 global sequential
     safe_state:                 Optional[str]                = None
     is_generated:               bool                         = False
-
+    not_applicable:        Optional[bool] = None
+    not_applicable_reason: Optional[str]  = None
 
 class RiskAssessmentCreate(RiskAssessmentBase):
     pass
@@ -185,7 +186,9 @@ class RiskAssessmentResponse(BaseModel):
     comments:      List[RiskAssessmentCommentResponse] = Field(default_factory=list)
     created_at:                 datetime
     updated_at:                 datetime
-
+    not_applicable:        Optional[bool] = None
+    not_applicable_reason: Optional[str]  = None
+    
     model_config = ConfigDict(
         from_attributes=True,
         alias_generator=lambda f: ''.join(
@@ -202,6 +205,7 @@ class RiskAssessmentResponse(BaseModel):
 class GenerateAllRequest(BaseModel):
     project_id:  str
     requested_by: str
+    force:        bool = False
 
 
 class GenerateAllResponse(BaseModel):

@@ -20,6 +20,7 @@ async def trigger_hara_update_webhook(
         "risk_assessment",
         "hazard_locked",
         "hazard_unlocked",
+        "banner_dismissed",
         "general",
         # More will be added here
     ],

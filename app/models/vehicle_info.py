@@ -1,6 +1,6 @@
 from pydantic import BaseModel, Field, ConfigDict
 from pydantic_core import core_schema
-from typing import Optional, Any
+from typing import Optional, Any, List
 from datetime import datetime
 from bson import ObjectId
 
@@ -42,6 +42,33 @@ class SteeringCapability(BaseModel):
     steering_angle_deg: Optional[float] = Field(None, ge=0, le=90, serialization_alias="steeringAngleDeg", description="Steering angle in degrees")
 
     model_config = ConfigDict(populate_by_name=True)
+    
+# =============================================================================
+# STEERING CAPABILITY
+# =============================================================================
+
+class Assumption(BaseModel):
+    assumption_id: str
+    description: str
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    
+    model_config = ConfigDict(populate_by_name=True)
+    
+class AssumptionCreate(BaseModel):
+    description: str = Field(..., min_length=1)
+    
+class AssumptionUpdate(BaseModel):
+    description: str = Field(..., min_length=1)
+    
+class AssumptionResponse(BaseModel):
+    assumption_id: str = Field(..., serialization_alias="assumptionId")
+    description: str
+    created_at: datetime = Field(..., serialization_alias="createdAt")
+    
+    model_config = ConfigDict(
+        populate_by_name=True,
+        serialize_by_alias=True,
+    )
 
 # =============================================================================
 # VEHICLE INFO MODELS
@@ -94,6 +121,7 @@ class VehicleInfoResponse(BaseModel):
     max_deceleration:    Optional[float]             = Field(None, serialization_alias="maxDeceleration")
     max_speed:           Optional[float]             = Field(None, serialization_alias="maxSpeed")
     steering_capability: Optional[SteeringCapability] = Field(None, serialization_alias="steeringCapability")
+    assumptions:         List[AssumptionResponse]    = Field(default_factory=list)               
     updated_by:          Optional[str]               = Field(None, serialization_alias="updatedBy")
     created_at:          datetime                    = Field(..., serialization_alias="createdAt")
     updated_at:          datetime                    = Field(..., serialization_alias="updatedAt")

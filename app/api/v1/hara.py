@@ -175,7 +175,31 @@ async def get_hara_study(
     vehicle_info = None
     if vehicle_info_doc:
         vehicle_info_doc["id"] = str(vehicle_info_doc.pop("_id"))
-        vehicle_info = vehicle_info_doc
+        assumptions = vehicle_info_doc.get("assumptions") or []
+        vehicle_info = {
+        "id":               vehicle_info_doc["id"],
+        "haraStudyId":      vehicle_info_doc.get("hara_study_id"),
+        "vehicleType":      vehicle_info_doc.get("vehicle_type"),
+        "automationType":   vehicle_info_doc.get("automation_type"),
+        "maxAcceleration":  vehicle_info_doc.get("max_acceleration"),
+        "maxDeceleration":  vehicle_info_doc.get("max_deceleration"),
+        "maxSpeed":         vehicle_info_doc.get("max_speed"),
+        "steeringCapability": {
+            "velocityMs":       vehicle_info_doc.get("steering_capability", {}).get("velocity_ms"),
+            "steeringAngleDeg": vehicle_info_doc.get("steering_capability", {}).get("steering_angle_deg"),
+        } if vehicle_info_doc.get("steering_capability") else None,
+        "assumptions": [
+            {
+                "assumptionId": a.get("assumption_id", ""),
+                "description":  a.get("description", ""),
+                "createdAt":    a.get("created_at").isoformat() if hasattr(a.get("created_at"), "isoformat") else str(a.get("created_at", "")),
+            }
+            for a in assumptions
+        ],
+        "updatedBy":  vehicle_info_doc.get("updated_by"),
+        "createdAt":  vehicle_info_doc.get("created_at"),
+        "updatedAt":  vehicle_info_doc.get("updated_at"),
+        }
 
     return {
         "id":          str(hara["_id"]),

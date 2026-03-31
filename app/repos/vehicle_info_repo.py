@@ -3,12 +3,34 @@ from bson import ObjectId
 from typing import Optional
 from datetime import datetime
 
-from app.models.vehicle_info import VehicleInfoInDB, VehicleInfoUpdate, VehicleInfoResponse
+from app.models.vehicle_info import VehicleInfoInDB, VehicleInfoUpdate, Assumption, AssumptionResponse, AssumptionCreate, AssumptionUpdate, VehicleInfoResponse
 
 class VehicleInfoRepository:
     def __init__(self, db: AsyncIOMotorDatabase):
         self.collection = db["hara_vehicle_info"]
         
+    # ── Assumption sequence ───────────────────────────────────────────────────
+    
+    async def _get_next_assumption_sequence(self, hara_study_id: str) -> int:    
+        doc = await self.collection.find_one(
+            {"hara_study_id": hara_study_id},
+            {"assumptions": 1}
+        )
+        if not doc or not doc.get("assumptions"):
+            return 1
+        numbers = []
+        for a in doc["assumptions"]:
+            aid = a.get("assumption_id", "")
+            if aid and aid.startswith("AS-"):
+                try:
+                    numbers.append(int(aid.split("-")[1]))
+                except (IndexError, ValueError):
+                    pass
+        
+        return max(numbers) + 1 if numbers else 1
+    
+    # ── Vehicle info upsert ───────────────────────────────────────────────────
+            
     async def upsert(
         self, 
         hara_study_id: str,
@@ -45,6 +67,7 @@ class VehicleInfoRepository:
                 "$set": changes,
                 "$setOnInsert": {
                     "hara_study_id": hara_study_id,
+                    "assumptions": [],
                     "created_at": datetime.utcnow()    
                 }, 
             },
@@ -53,12 +76,93 @@ class VehicleInfoRepository:
         
         return await self.get_by_study_id(hara_study_id)
     
+    # ── Assumption CRUD ───────────────────────────────────────────────────────
+    
+    async def add_assumption(
+        self, 
+        hara_study_id: str,
+        data: AssumptionCreate,
+        updated_by: Optional[str] = None
+    ) -> Optional[VehicleInfoInDB]:
+        
+        seq = await self._get_next_assumption_sequence(hara_study_id)
+        assumption = {
+            "assumption_id": f"AS-{seq:03d}",
+            "description": data.description,
+            "created_at": datetime.utcnow(),
+        }
+        
+        result = await self.collection.find_one_and_update(
+            {"hara_study_id": hara_study_id},
+            {
+                "$push": {"assumptions": assumption},
+                "$set":  {
+                    "updated_at": datetime.utcnow(),
+                    **({"updated_by": updated_by} if updated_by else {}),
+                },
+            },
+            upsert=True,
+            return_document=True,
+        )
+        return VehicleInfoInDB(**result) if result else None
+    
+    async def update_assumption(
+        self,
+        hara_study_id: str,
+        assumption_id: str,
+        data:          AssumptionUpdate,
+        updated_by:    Optional[str] = None,
+    ) -> Optional[VehicleInfoInDB]:
+        result = await self.collection.find_one_and_update(
+            {
+                "hara_study_id":              hara_study_id,
+                "assumptions.assumption_id":  assumption_id,
+            },
+            {
+                "$set": {
+                    "assumptions.$.description": data.description,
+                    "updated_at":                datetime.utcnow(),
+                    **({"updated_by": updated_by} if updated_by else {}),
+                },
+            },
+            return_document=True,
+        )
+        return VehicleInfoInDB(**result) if result else None
+
+    async def delete_assumption(
+        self,
+        hara_study_id: str,
+        assumption_id: str,
+        updated_by:    Optional[str] = None,
+    ) -> Optional[VehicleInfoInDB]:
+        result = await self.collection.find_one_and_update(
+            {"hara_study_id": hara_study_id},
+            {
+                "$pull": {"assumptions": {"assumption_id": assumption_id}},
+                "$set":  {
+                    "updated_at": datetime.utcnow(),
+                    **({"updated_by": updated_by} if updated_by else {}),
+                },
+            },
+            return_document=True,
+        )
+        return VehicleInfoInDB(**result) if result else None
     
     async def get_by_study_id(self, hara_study_id: str) -> Optional[VehicleInfoInDB]:
         doc = await self.collection.find_one({"hara_study_id": hara_study_id})
-        return VehicleInfoInDB(**doc) if doc else None
+        if not doc:
+            return None
+        # Ensure assumptions is present and is a list
+        if "assumptions" not in doc or doc["assumptions"] is None:
+            doc["assumptions"] = []
+        return VehicleInfoInDB(**doc)
+    
+    async def get_raw(self, hara_study_id: str) -> Optional[dict]:
+        return await self.collection.find_one({"hara_study_id": hara_study_id})
 
     async def delete_by_study_id(self, hara_study_id: str) -> bool:
         result = await self.collection.delete_one({"hara_study_id": hara_study_id})
-        return result.deleted_count > 0
+        if result and ("assumptions" not in result or result["assumptions"] is None):
+            result["assumptions"] = []
+        return VehicleInfoInDB(**result) if result else None
         

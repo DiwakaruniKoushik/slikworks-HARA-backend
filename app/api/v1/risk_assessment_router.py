@@ -27,7 +27,7 @@ async def generate_all_risk_assessments(
     db: AsyncIOMotorDatabase = Depends(get_db)
 ):
     service = RiskAssessmentService(db)
-    result = await service.generate_all(hara_study_id)
+    result = await service.generate_all(hara_study_id, force = data.force)
     
     await trigger_hara_update_webhook(
         project_id=data.project_id, 
