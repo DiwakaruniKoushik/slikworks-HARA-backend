@@ -414,6 +414,8 @@ async def ai_recommend_mapping(
         recommendations = recommendations,
     )
     
+import asyncio
+
 @router.post(
     "/{hara_study_id}/mappings/ai-recommend-all",
     response_model=AIBulkMappingRecommendResponse,
@@ -485,77 +487,64 @@ async def ai_recommend_all_mappings(
         for a in assumption_docs
     ]
 
-    # ── 4. Single Claude call ─────────────────────────────────────────────────
+    # ── 4. One Claude call per hazard, all parallel ───────────────────────────
     client = AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
-    prompt = _build_bulk_mapping_prompt(
-        hazards         = hazards,
-        scenarios       = scenarios,
-        vehicle_info    = vehicle_info,
-        automation_type = automation_type,
-        assumptions     = assumptions,
-    )
-
-    try:
-        message = await client.messages.create(
-            model      = "claude-sonnet-4-20250514",
-            max_tokens = 4096,
-            temperature = 0,
-            system     = _BULK_MAPPING_SYSTEM_PROMPT,
-            messages   = [{"role": "user", "content": prompt}],
-        )
-    except Exception as exc:
-        logger.error(f"Anthropic bulk mapping call failed: {exc}")
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"AI service error: {str(exc)}",
-        )
-
-    raw = message.content[0].text.strip()
-    if raw.startswith("```"):
-        raw = raw.split("```")[1]
-        if raw.startswith("json"):
-            raw = raw[4:]
-        raw = raw.strip()
-
-    try:
-        ai_data = json.loads(raw)
-    except json.JSONDecodeError:
-        logger.error(f"Failed to parse bulk AI mapping response: {raw[:300]}")
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="AI returned malformed JSON",
-        )
-
     valid_scenario_ids = {s["id"] for s in scenarios}
-    valid_hazard_ids   = {h["id"] for h in hazards}
-    result_hazards: List[HazardRecommendations] = []
 
-    for hazard_id, items in ai_data.items():
-        if hazard_id not in valid_hazard_ids:
-            continue
+    async def _recommend_one(hazard: dict) -> HazardRecommendations:
+        prompt = _build_mapping_prompt(
+            hazard_id          = hazard["hazard_id"],
+            hazard_name        = hazard["name"],
+            hazard_description = hazard["description"],
+            scenarios          = scenarios,
+            vehicle_info       = vehicle_info,
+            automation_type    = automation_type,
+            assumptions        = assumptions,
+        )
+        try:
+            message = await client.messages.create(
+                model       = "claude-sonnet-4-20250514",
+                max_tokens  = 2048,
+                temperature = 0,
+                system      = _MAPPING_SYSTEM_PROMPT,
+                messages    = [{"role": "user", "content": prompt}],
+            )
+        except Exception as exc:
+            logger.error(f"Anthropic call failed for hazard {hazard['id']}: {exc}")
+            return HazardRecommendations(hazard_id=hazard["id"], recommendations=[])
+
+        raw = message.content[0].text.strip()
+        if raw.startswith("```"):
+            raw = raw.split("```")[1]
+            if raw.startswith("json"):
+                raw = raw[4:]
+            raw = raw.strip()
+
+        try:
+            ai_data = json.loads(raw)
+        except json.JSONDecodeError:
+            logger.error(f"Malformed JSON for hazard {hazard['id']}: {raw[:200]}")
+            return HazardRecommendations(hazard_id=hazard["id"], recommendations=[])
+
         recs = []
-        for item in items:
+        for item in ai_data:
             sid = item.get("scenario_id", "")
             if sid not in valid_scenario_ids:
                 continue
             recs.append(ScenarioRecommendation(
                 scenario_id = sid,
-                recommended = bool(
-                    item.get("recommended") or item.get("recommend", False)
-                ),
+                recommended = bool(item.get("recommended") or item.get("recommend", False)),
                 confidence  = item.get("confidence", "low"),
                 rationale   = item.get("rationale", ""),
             ))
-        result_hazards.append(HazardRecommendations(
-            hazard_id       = hazard_id,
-            recommendations = recs,
-        ))
+        return HazardRecommendations(hazard_id=hazard["id"], recommendations=recs)
+
+    results = await asyncio.gather(*[_recommend_one(h) for h in hazards])
 
     return AIBulkMappingRecommendResponse(
         hara_study_id = hara_study_id,
-        hazards       = result_hazards,
+        hazards       = list(results),
     )
-
 # =============================================================================
 # UPSERT MAPPING FOR A HAZARD
 # POST /api/v1/hara/{hara_study_id}/mappings

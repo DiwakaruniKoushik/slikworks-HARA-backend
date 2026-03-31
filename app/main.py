@@ -8,16 +8,16 @@ from app.api.v1 import hara, vehicle_info, hara_data, hara_mapping, risk_assessm
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    import subprocess
-    import shutil
-    if not shutil.which("tesseract"):
-        print("Installing tesseract")
-        try:
-            subprocess.run(["apt-get", "update", "-qq"], check=True)
-            subprocess.run(["apt-get", "install", "-y", "-q", "tesseract-ocr", "tesseract-ocr-eng"], check=True)
-            print("Tesseract Installed")
-        except Exception as e:
-            print(f"Tesseract installation failed: {e}")  # ✅ fixed: was missing f-string
+    # import subprocess
+    # import shutil
+    # if not shutil.which("tesseract"):
+    #     print("Installing tesseract")
+    #     try:
+    #         subprocess.run(["apt-get", "update", "-qq"], check=True)
+    #         subprocess.run(["apt-get", "install", "-y", "-q", "tesseract-ocr", "tesseract-ocr-eng"], check=True)
+    #         print("Tesseract Installed")
+    #     except Exception as e:
+    #         print(f"Tesseract installation failed: {e}")  # ✅ fixed: was missing f-string
 
     await connect_to_mongo()
     yield
@@ -57,34 +57,34 @@ async def root():
 async def health_check():
     return {"status": "healthy", "service": "HARA"}
 
-@app.get("/debug/tesseract")
-async def debug_tesseract():
-    import os
-    import pytesseract
-    paths_checked = {
-        path: os.path.exists(path)
-        for path in ["/usr/bin/tesseract", "/usr/local/bin/tesseract", "/app/.venv/bin/tesseract"]
-    }
-    try:
-        version = str(pytesseract.get_tesseract_version())
-    except Exception as e:
-        version = f"Error: {str(e)}"
-    return {"version": version, "paths": paths_checked}
+# @app.get("/debug/tesseract")
+# async def debug_tesseract():
+#     import os
+#     import pytesseract
+#     paths_checked = {
+#         path: os.path.exists(path)
+#         for path in ["/usr/bin/tesseract", "/usr/local/bin/tesseract", "/app/.venv/bin/tesseract"]
+#     }
+#     try:
+#         version = str(pytesseract.get_tesseract_version())
+#     except Exception as e:
+#         version = f"Error: {str(e)}"
+#     return {"version": version, "paths": paths_checked}
 
-@app.get("/debug/system")
-async def debug_system():
-    import subprocess
-    import shutil
+# @app.get("/debug/system")
+# async def debug_system():
+#     import subprocess
+#     import shutil
 
-    results = {}
-    results["apt"] = shutil.which("apt-get") is not None
-    results["apk"] = shutil.which("apk") is not None
-    results["yum"] = shutil.which("yum") is not None
+#     results = {}
+#     results["apt"] = shutil.which("apt-get") is not None
+#     results["apk"] = shutil.which("apk") is not None
+#     results["yum"] = shutil.which("yum") is not None
 
-    try:
-        os_info = subprocess.run(["cat", "/etc/os-release"], capture_output=True, text=True)
-        results["os"] = os_info.stdout
-    except:
-        results["os"] = "unknown"
+#     try:
+#         os_info = subprocess.run(["cat", "/etc/os-release"], capture_output=True, text=True)
+#         results["os"] = os_info.stdout
+#     except:
+#         results["os"] = "unknown"
 
-    return results
+#     return results
