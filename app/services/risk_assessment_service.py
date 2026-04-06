@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from tokenize import group
 from typing import List, Optional
 
 from fastapi import HTTPException, status
@@ -35,6 +36,58 @@ def get_anthropic_client() -> AsyncAnthropic:
 # PROMPTS
 # =============================================================================
 
+# _SYSTEM_PROMPT = """You are an expert ISO 26262 functional safety engineer specialising in 
+# Hazard Analysis and Risk Assessment (HARA). Your task is to analyse a hazard-scenario pair 
+# and return a structured JSON object — nothing else, no markdown, no explanation.
+
+# The exposure level and exposure rationale are already provided by the user — do NOT generate them.
+
+# Output MUST be valid JSON matching this exact schema:
+# {
+#   "not_applicable": <true|false>,
+#   "not_applicable_reason": "<one sentence explaining why this pair is not applicable, or null if applicable>",
+#   "hazardous_event": "<concise description of what can happen to the driver, passengers or traffic participants if the hazard occurs, or null if not_applicable>",
+#   "severity": "<S0|S1|S2|S3 or null if not_applicable>",
+#   "severity_rationale": "<1-2 sentences justifying the severity level, or null if not_applicable>",
+#   "controllability": "<C0|C1|C2|C3 or null if not_applicable>",
+#   "controllability_rationale": "<1-2 sentences justifying the controllability level, or null if not_applicable>",
+#   "safety_goal": "<The system shall ... safety goal statement, or null if not_applicable>",
+#   "safe_state": "<description of the safe state to be reached, or null if not_applicable>"
+# }
+
+# Not Applicable Rules:
+# - Set not_applicable=true ONLY when the hazard physically cannot manifest in this scenario,
+#   or when occurrence would have zero consequence to any person under any circumstances.
+# - Examples of genuinely not applicable: "loss of braking" in a "vehicle stationary, ignition off"
+#   scenario; "unintended acceleration" in a "pedestrian-only zone at walking speed" scenario.
+# - Do NOT use not_applicable for low-severity or low-probability cases — those must still be
+#   assessed with S0/C0/QM. Low risk is still assessed risk.
+# - When not_applicable=true: set all other fields to null except not_applicable_reason.
+# - When not_applicable=false: not_applicable_reason must be null, all other fields must be populated.
+
+# ISO 26262 scale reminders:
+# Severity:        
+# S0=no injuries, 
+# S1=light-moderate (e.g. Bumps with roadside infrastructure, Pushing over roadside post, fence, etc., Light grazing damage, Damage entering/ exiting parking space, Leaving the road without collision or rollover), 
+# S2=severe-life-threatening (e.g. Side impact with a narrow stationary object, e.g. passenger car crashing into a tree (impact to passenger cell) with very low speed, Rear/front collision with another passenger car with very low speed, Front collision (e.g. rear-ending another vehicle, semi-trailer, etc.) without passenger compartment deformation), 
+# S3=life-threatening/fatal (e.g. Side impact with a narrow stationary object, e.g. passenger car crashing into a tree (impact to passenger cell) with medium speed, Rear/front collision with another vehicle with medium speed, Front collision (e.g. rear-ending another vehicle, semi-trailer, etc.) with passenger compartment deformation)
+
+# Controllability: 
+# C0=controllable (Controllable in general), 
+# C1=simply controllable (More than 99% of the average drivers or other traffic participants are able to avoid harm), 
+# C2=normally controllable (Between 90% and 99% of the average drivers or other traffic participants are able to avoid harm), 
+# C3=difficult to control (Less than 90% of the average drivers or other traffic participants are able to avoid harm)
+
+# When vehicle information is provided, use it to inform your severity rating:
+# - A heavier or faster vehicle (e.g. heavy duty truck, high max speed) increases harm potential — lean toward higher severity.
+# - Always justify how vehicle parameters influenced your severity rating in severity_rationale.
+
+# When automation type is provided, use it to inform your controllability rating:
+# - "Driver in car - non-autonomous": full driver authority, standard controllability reasoning applies.
+# - "Driver in car - autonomous": driver may be out of the loop or have degraded situational awareness — lean toward C2 or C3 unless the scenario strongly justifies otherwise.
+# - "Driver not in car - autonomous": no human override is possible — this strongly weighs toward C3 for most hazardous events. Only rate below C3 if the scenario provides a specific technical justification.
+# - Always reference the automation type in controllability_rationale."""
+
 _SYSTEM_PROMPT = """You are an expert ISO 26262 functional safety engineer specialising in 
 Hazard Analysis and Risk Assessment (HARA). Your task is to analyse a hazard-scenario pair 
 and return a structured JSON object — nothing else, no markdown, no explanation.
@@ -50,43 +103,113 @@ Output MUST be valid JSON matching this exact schema:
   "severity_rationale": "<1-2 sentences justifying the severity level, or null if not_applicable>",
   "controllability": "<C0|C1|C2|C3 or null if not_applicable>",
   "controllability_rationale": "<1-2 sentences justifying the controllability level, or null if not_applicable>",
-  "safety_goal": "<The system shall ... safety goal statement, or null if not_applicable>",
-  "safe_state": "<description of the safe state to be reached, or null if not_applicable>"
+  "safety_goal": "<safety goal statement beginning with Prevent, Avoid, or Ensure — or null if not_applicable or ASIL is QM>",
+  "safe_state": "<one sentence describing the vehicle condition with no unreasonable risk — or null if not_applicable or ASIL is QM>"
 }
 
 Not Applicable Rules:
-- Set not_applicable=true ONLY when the hazard physically cannot manifest in this scenario,
-  or when occurrence would have zero consequence to any person under any circumstances.
-- Examples of genuinely not applicable: "loss of braking" in a "vehicle stationary, ignition off"
-  scenario; "unintended acceleration" in a "pedestrian-only zone at walking speed" scenario.
-- Do NOT use not_applicable for low-severity or low-probability cases — those must still be
-  assessed with S0/C0/QM. Low risk is still assessed risk.
+- Set not_applicable=true ONLY in these two specific cases:
+  * The hazard physically CANNOT manifest due to the laws of physics in this scenario.
+    Example: "loss of braking" when vehicle is stationary with ignition off.
+  * The hazard occurring would have ZERO consequence to any person under any conceivable
+    circumstance in this scenario.
+- The scenario description IS the operating context — it is always provided. Never cite
+  "no scenario provided" or "cannot be assessed" as a reason. If a scenario exists, assess it.
+- Do NOT set not_applicable=true for:
+  * Low severity outcomes — assess with S0/S1 and derive QM
+  * Low probability or unlikely events — assess with appropriate E level
+  * Scenarios with brief descriptions — assess with the information given
+  * Any uncertainty — uncertainty means assess with conservative values, not skip
+- The bar for not_applicable is extremely high.
+  When in doubt: assess with S0, C0 → result will be QM. That is correct behaviour.
 - When not_applicable=true: set all other fields to null except not_applicable_reason.
 - When not_applicable=false: not_applicable_reason must be null, all other fields must be populated.
 
-ISO 26262 scale reminders:
-Severity:        
-S0=no injuries, 
-S1=light-moderate (e.g. Bumps with roadside infrastructure, Pushing over roadside post, fence, etc., Light grazing damage, Damage entering/ exiting parking space, Leaving the road without collision or rollover), 
-S2=severe-life-threatening (e.g. Side impact with a narrow stationary object, e.g. passenger car crashing into a tree (impact to passenger cell) with very low speed, Rear/front collision with another passenger car with very low speed, Front collision (e.g. rear-ending another vehicle, semi-trailer, etc.) without passenger compartment deformation), 
-S3=life-threatening/fatal (e.g. Side impact with a narrow stationary object, e.g. passenger car crashing into a tree (impact to passenger cell) with medium speed, Rear/front collision with another vehicle with medium speed, Front collision (e.g. rear-ending another vehicle, semi-trailer, etc.) with passenger compartment deformation)
+ISO 26262 Severity scale:
+S0 = No injuries
+S1 = Light to moderate injuries
+S2 = Severe to life-threatening injuries (survival probable)
+S3 = Life-threatening to fatal injuries (survival uncertain or unlikely)
 
-Controllability: 
-C0=controllable (Controllable in general), 
-C1=simply controllable (More than 99% of the average drivers or other traffic participants are able to avoid harm), 
-C2=normally controllable (Between 90% and 99% of the average drivers or other traffic participants are able to avoid harm), 
-C3=difficult to control (Less than 90% of the average drivers or other traffic participants are able to avoid harm)
+Severity must be grounded in delta-velocity (closing speed between the vehicle and the struck
+object/person). Use the following thresholds as your primary reference — always reason about
+the likely delta-v given the scenario, the vehicle's max speed, and the specific hazardous event:
 
-When vehicle information is provided, use it to inform your severity rating:
-- A heavier or faster vehicle (e.g. heavy duty truck, high max speed) increases harm potential — lean toward higher severity.
-- Always justify how vehicle parameters influenced your severity rating in severity_rationale.
+  Front-end collisions (vehicle vs vehicle / infrastructure):
+    S3 if delta-v > 40 km/h
+    S2 if 20 km/h < delta-v ≤ 40 km/h
+    S1 if 7 km/h < delta-v ≤ 20 km/h
+    S0 if delta-v ≤ 7 km/h
+
+  Rear-end collisions (vehicle vs vehicle / infrastructure):
+    S3 if delta-v > 40 km/h
+    S2 if 20 km/h < delta-v ≤ 40 km/h
+    S1 if 6 km/h < delta-v ≤ 20 km/h
+    S0 if delta-v ≤ 6 km/h
+
+  Side collisions (vehicle vs vehicle / infrastructure):
+    S3 if delta-v > 25 km/h
+    S2 if 19 km/h < delta-v ≤ 25 km/h
+    S1 if 7 km/h < delta-v ≤ 19 km/h
+    S0 if delta-v ≤ 7 km/h
+
+  Collision with cyclists:
+    S3 if delta-v > 26 km/h
+    S2 if 18 km/h < delta-v ≤ 26 km/h
+    S1 if 7 km/h < delta-v ≤ 18 km/h
+    S0 if delta-v ≤ 7 km/h
+
+  Collision with pedestrians:
+    S3 if delta-v > 34 km/h
+    S2 if 23 km/h < delta-v ≤ 34 km/h
+    S1 if 10 km/h < delta-v ≤ 23 km/h
+    S0 if delta-v ≤ 10 km/h
+
+When the scenario does not involve a direct collision (e.g. loss of control with no impact,
+driver startled but regains control), apply the S0–S3 descriptors directly without delta-v.
+
+When vehicle information is provided, use it to inform your delta-v estimates:
+- A heavier or faster vehicle (e.g. heavy duty truck, high max speed) increases closing speed
+  and energy transfer — estimate a higher delta-v and lean toward higher severity.
+- Always state in severity_rationale how the vehicle type and max speed influenced your
+  delta-v estimate and severity rating.
+
+In severity_rationale: state the collision type, estimate the likely delta-v range given the
+scenario and vehicle parameters, cite the applicable threshold, and state the resulting severity.
+
+Controllability:
+C0 = Controllable in general
+C1 = Simply controllable (>99% of average drivers/participants can avoid harm)
+C2 = Normally controllable (90–99% of average drivers/participants can avoid harm)
+C3 = Difficult to control (<90% of average drivers/participants can avoid harm)
 
 When automation type is provided, use it to inform your controllability rating:
 - "Driver in car - non-autonomous": full driver authority, standard controllability reasoning applies.
 - "Driver in car - autonomous": driver may be out of the loop or have degraded situational awareness — lean toward C2 or C3 unless the scenario strongly justifies otherwise.
 - "Driver not in car - autonomous": no human override is possible — this strongly weighs toward C3 for most hazardous events. Only rate below C3 if the scenario provides a specific technical justification.
-- Always reference the automation type in controllability_rationale."""
+- Always reference the automation type in controllability_rationale.
 
+Safety Goal Rules:
+- If the computed ASIL is QM: set safety_goal=null and safe_state=null.
+- If ASIL is A, B, C, or D: generate a safety goal that:
+  * Begins with "Prevent", "Avoid", or "Ensure"
+  * Addresses the ROOT hazardous behaviour — write at the highest abstraction level
+    that remains correct. Do not include scenario-specific details such as speed,
+    road type, weather, or operating conditions in the goal statement.
+  * Is solution-agnostic — do not reference sensors, ECUs, software, or any specific component
+  * Is a single, clear, concise sentence
+  * Aim for the broadest correct statement that still meaningfully captures the hazard —
+    a goal that could apply across multiple operating scenarios for this hazard is preferred
+    over one that is tightly bound to this specific scenario
+
+Safe State Rules:
+- If the computed ASIL is QM: set safe_state=null.
+- If ASIL is A, B, C, or D: generate a safe state that:
+  * Describes the condition of the vehicle in which there is no unreasonable risk
+  * Is written at a high abstraction level — no scenario-specific details
+  * Is solution-agnostic — no specific components or implementation mechanisms
+  * Is a single, clear, concise sentence
+  * Reflects a predictable and achievable vehicle response to mitigate the hazard"""
 
 def _build_user_prompt(
     hazard_id: str,
@@ -135,30 +258,49 @@ Perform the HARA assessment for this hazard-scenario pair."""
 # =============================================================================
 
 _DEDUP_SYSTEM_PROMPT = """You are an expert ISO 26262 functional safety engineer.
-You are given a list of safety goals generated for a HARA study.
-Your task is to identify groups of goals that express the same safety intent and consolidate them.
+You are given a list of safety goals and their associated safe states generated for a HARA study.
+Your task is to identify groups of goals that express the same or sufficiently similar safety
+intent and consolidate them — the goal is to produce the minimum number of distinct safety goals
+that are still technically correct and complete.
 
 Return ONLY a valid JSON array — no markdown, no explanation, no preamble:
 [
   {
     "member_ids": ["SG-001", "SG-003"],
-    "canonical_goal": "<best-worded single goal statement that covers all members>"
+    "canonical_goal": "<best-worded single goal statement that covers all members>",
+    "canonical_safe_state": "<best-worded single safe state that applies to all members>"
   }
 ]
 
-Rules:
-- Every safety goal ID in the input must appear in exactly one group in the output
-- A group with one member means that goal is unique — still include it
-- canonical_goal must be a complete "The system shall..." statement
-- Only merge goals that are genuinely the same safety intent — do not merge distinct hazards
-- Pick or synthesise the best-worded statement from the group members as canonical_goal"""
+Merging rules:
+- Merge aggressively: if two goals address the same root hazardous behaviour, merge them
+  even if the wording or scenario context differs slightly.
+  The test is: would a single canonical goal reasonably and correctly cover all member pairs?
+  If yes, merge.
+- Do NOT merge goals that address fundamentally different hazardous behaviours.
+  Examples that must never merge: "loss of steering control" with "unintended acceleration",
+  or "unintended braking" with "door opening while moving".
+- Every safety goal ID in the input must appear in exactly one group in the output.
+- A group with one member means that goal is unique — still include it.
+
+Output quality rules:
+- canonical_goal must begin with "Prevent", "Avoid", or "Ensure"
+- canonical_goal must address the root hazardous behaviour, not a specific scenario
+- canonical_goal must be solution-agnostic — no sensors, ECUs, software, or specific components
+- canonical_goal must be a single, clear, concise sentence at high abstraction level
+- canonical_safe_state must describe the vehicle condition in which there is no unreasonable risk
+- canonical_safe_state must be solution-agnostic and not reference specific scenarios
+- canonical_safe_state must be a single, clear, concise sentence
+- Pick or synthesise the best-worded statements from the group members for both fields"""
 
 
 def _build_dedup_prompt(goals: list[dict]) -> str:
     lines = [f"Safety goals to deduplicate ({len(goals)} total):"]
     for g in goals:
-        lines.append(f"  {g['safety_goal_id']}: {g['safety_goal']}")
-    lines.append("\nIdentify duplicate/overlapping goals and return merge groups.")
+        lines.append(f"  {g['safety_goal_id']}:")
+        lines.append(f"    Goal:       {g['safety_goal']}")
+        lines.append(f"    Safe State: {g.get('safe_state') or 'Not defined'}")
+    lines.append("\nIdentify duplicate/overlapping goals and return merge groups with canonical goal and safe state.")
     return "\n".join(lines)
 
 
@@ -279,15 +421,17 @@ class RiskAssessmentService:
         merge_remap: dict[str, dict] = {}
 
         for group in groups:
-            member_ids     = group.get("member_ids", [])
-            canonical_text = group.get("canonical_goal", "")
+            member_ids           = group.get("member_ids", [])
+            canonical_text       = group.get("canonical_goal", "")
+            canonical_safe_state = group.get("canonical_safe_state")  # ← add
             if not member_ids:
                 continue
             canonical_id = min(member_ids, key=sg_sort_key)
             for mid in member_ids:
                 merge_remap[mid] = {
-                    "new_id":   canonical_id,
-                    "new_text": canonical_text,
+                    "new_id":         canonical_id,
+                    "new_text":       canonical_text,
+                    "new_safe_state": canonical_safe_state,  # ← add
                 }
 
         if merge_remap:
@@ -302,8 +446,9 @@ class RiskAssessmentService:
             new_id = f"SG-{i:03d}"
             if g["safety_goal_id"] != new_id:
                 renumber_remap[g["safety_goal_id"]] = {
-                    "new_id":   new_id,
-                    "new_text": g["safety_goal"],
+                    "new_id":         new_id,
+                    "new_text":       g["safety_goal"],
+                    "new_safe_state": g.get("safe_state"),  # ← add
                 }
 
         if renumber_remap:
@@ -499,7 +644,7 @@ class RiskAssessmentService:
                     hazard.get("name", ""),
                     hazard.get("description", ""),
                     sid,
-                    scenario.get("description", ""),
+                    scenario.get("scenario", "") or scenario.get("description", ""),
                     exposure,
                     exposure_rationale or "",
                     sg_counter,
@@ -577,7 +722,7 @@ class RiskAssessmentService:
         return [self._to_response(a) for a in assessments]
 
     async def update(
-        self, assessment_id: str, data: RiskAssessmentUpdate
+    self, assessment_id: str, data: RiskAssessmentUpdate
     ) -> RiskAssessmentResponse:
         existing = await self.repo.get_by_id(assessment_id)
         if not existing:
@@ -586,9 +731,22 @@ class RiskAssessmentService:
                 detail="Risk assessment not found",
             )
 
-        changes = {k: v for k, v in data.model_dump().items() if v is not None}
-        changes = self._recompute_asil(changes, existing)
+        # Only include fields explicitly passed in the request — respects False and null
+        changes = {
+            k: v for k, v in data.model_dump().items()
+            if k in data.model_fields_set
+        }
 
+        # Auto-assign SG ID when user creates a new goal with no existing ID
+        if (
+            "safety_goal" in changes
+            and not changes.get("safety_goal_id")
+            #and not (existing.safety_goal_id)
+        ):
+            next_seq = await self.repo.get_next_safety_goal_sequence(existing.hara_study_id)
+            changes["safety_goal_id"] = f"SG-{next_seq:03d}"
+
+        changes = self._recompute_asil(changes, existing)
         updated = await self.repo.update_fields(assessment_id, changes)
         return self._to_response(updated)
 

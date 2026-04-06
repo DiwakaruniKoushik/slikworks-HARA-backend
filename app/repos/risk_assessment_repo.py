@@ -136,36 +136,56 @@ class RiskAssessmentRepository:
         return max(numbers) + 1 if numbers else 1
 
     async def get_existing_safety_goals(self, hara_study_id: str) -> list[dict]:
-        """
-        Returns deduplicated list of {safety_goal_id, safety_goal} pairs
-        for all assessed hazard-scenario pairs in the study, sorted by ID.
-        """
         cursor = self.collection.find(
             {
                 "hara_study_id":  hara_study_id,
                 "safety_goal_id": {"$ne": None},
                 "safety_goal":    {"$ne": None},
+                "not_applicable": {"$ne": True},
             },
-            {"safety_goal_id": 1, "safety_goal": 1}
+            {"safety_goal_id": 1, "safety_goal": 1, "safe_state": 1}
         )
         docs = await cursor.to_list(length=None)
-        seen: dict[str, str] = {}
+        seen: dict[str, dict] = {}
         for doc in docs:
             sg_id = doc.get("safety_goal_id")
-            sg    = doc.get("safety_goal")
             if sg_id and sg_id not in seen:
-                seen[sg_id] = sg
-        return sorted(
-            [{"safety_goal_id": k, "safety_goal": v} for k, v in seen.items()],
-            key=lambda x: x["safety_goal_id"],
+                seen[sg_id] = {
+                    "safety_goal_id": sg_id,
+                    "safety_goal":    doc.get("safety_goal"),
+                    "safe_state":     doc.get("safe_state"),
+                }
+        return sorted(seen.values(), key=lambda x: x["safety_goal_id"])
+    
+    async def propogate_safe_state(
+        self, 
+        hara_study_id: str,
+        safety_goal_id: str,
+        safe_state: str | None,
+    ) -> int:
+        """
+        Write the same safe_state to every assessment in this study
+        that shares the given safety_goal_id.
+        Called when user edits safe state in the drawer.
+        """
+        result = await self.collection.update_many(
+            {
+                "hara_study_id": hara_study_id,
+                "safety_goal_id": safety_goal_id,
+            },
+            {"set": {
+                "safe_state": safe_state,
+                "updated_at": datetime.utcnow(),
+            }},
         )
+        return result.modified_count
 
     # ── Bulk ops ──────────────────────────────────────────────────────────────
 
     async def bulk_remap_safety_goals(
         self,
         hara_study_id: str,
-        remap: dict,  # {old_sg_id: {"new_id": str, "new_text": str}}
+        remap: dict,  # {old_sg_id: {"new_id": str, "new_text": str, "new_safe_state": str[None]}}
     ) -> int:
         """Bulk update safety_goal_id and safety_goal text for all matching rows."""
         updated = 0
@@ -178,6 +198,7 @@ class RiskAssessmentRepository:
                 {"$set": {
                     "safety_goal_id": target["new_id"],
                     "safety_goal":    target["new_text"],
+                    "safe_state":     target.get("new_safe_state"),
                     "updated_at":     datetime.utcnow(),
                 }}
             )

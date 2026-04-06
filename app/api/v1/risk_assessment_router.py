@@ -6,76 +6,137 @@ from typing import List
 
 from app.deps import get_db
 from app.models.risk_assessment import (
-    GenerateAllRequest, 
+    GenerateAllRequest,
     GenerateAllResponse,
     RiskAssessmentResponse,
     RiskAssessmentUpdate,
     AddRiskAssessmentCommentRequest,
     RiskAssessmentCommentInDB,
+    SafetyGoalSummary,
+    PropagateSafeStateRequest,
+    PropagateSafeStateResponse,
 )
 from app.services.risk_assessment_service import RiskAssessmentService
 from app.utils.webhook_helper import trigger_hara_update_webhook
 
 router = APIRouter()
 
-@router.post("/{hara_study_id}/risk-assessments/generate-all",
-             response_model=GenerateAllResponse,
-             status_code=status.HTTP_200_OK)
+
+@router.post(
+    "/{hara_study_id}/risk-assessments/generate-all",
+    response_model=GenerateAllResponse,
+    status_code=status.HTTP_200_OK,
+)
 async def generate_all_risk_assessments(
     hara_study_id: str,
     data: GenerateAllRequest,
-    db: AsyncIOMotorDatabase = Depends(get_db)
+    db: AsyncIOMotorDatabase = Depends(get_db),
 ):
     service = RiskAssessmentService(db)
-    result = await service.generate_all(hara_study_id, force = data.force)
-    
+    result  = await service.generate_all(hara_study_id, force=data.force)
     await trigger_hara_update_webhook(
-        project_id=data.project_id, 
-        user_email = data.requested_by,
+        project_id=data.project_id,
+        user_email=data.requested_by,
         update_type="risk_assessment",
         hara_id=hara_study_id,
         metadata={"changeType": "generate_all", "count": result.generated},
     )
-    
     return result
 
-@router.get("/{hara_study_id}/risk-assessments",
-            response_model=List[RiskAssessmentResponse])
+
+@router.get(
+    "/{hara_study_id}/risk-assessments",
+    response_model=List[RiskAssessmentResponse],
+)
 async def get_risk_assessments(
     hara_study_id: str,
-    db: AsyncIOMotorDatabase = Depends(get_db)
+    db: AsyncIOMotorDatabase = Depends(get_db),
 ):
     service = RiskAssessmentService(db)
     return await service.get_all(hara_study_id)
 
 
+# ── Safety goal list — used by drawer dropdown ────────────────────────────────
+
+@router.get(
+    "/{hara_study_id}/safety-goals",
+    response_model=List[SafetyGoalSummary],
+    status_code=status.HTTP_200_OK,
+)
+async def get_safety_goals(
+    hara_study_id: str,
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Returns deduplicated list of safety goals for this study — used to populate the dropdown."""
+    service = RiskAssessmentService(db)
+    goals   = await service.repo.get_existing_safety_goals(hara_study_id)
+    return [SafetyGoalSummary(**g) for g in goals]
+
+
+# ── Safe state propagation ────────────────────────────────────────────────────
+
+@router.patch(
+    "/{hara_study_id}/safety-goals/{safety_goal_id}/safe-state",
+    response_model=PropagateSafeStateResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def propagate_safe_state(
+    hara_study_id:  str,
+    safety_goal_id: str,
+    data:           PropagateSafeStateRequest,
+    db:             AsyncIOMotorDatabase = Depends(get_db),
+):
+    """
+    Propagates a safe state edit to all assessments in the study
+    that share the same safety_goal_id.
+    """
+    service       = RiskAssessmentService(db)
+    updated_count = await service.repo.propagate_safe_state(
+        hara_study_id, safety_goal_id, data.safe_state
+    )
+    await trigger_hara_update_webhook(
+        project_id=data.project_id,
+        user_email=data.updated_by,
+        update_type="risk_assessment",
+        hara_id=hara_study_id,
+        metadata={
+            "changeType":    "safe_state_propagated",
+            "safetyGoalId":  safety_goal_id,
+            "updatedCount":  updated_count,
+        },
+    )
+    return PropagateSafeStateResponse(updated_count=updated_count)
+
+
+# ── Assessment CRUD ───────────────────────────────────────────────────────────
+
 @router.patch(
     "/{hara_study_id}/risk-assessments/{assessment_id}",
-    response_model=RiskAssessmentResponse
+    response_model=RiskAssessmentResponse,
 )
 async def update_risk_assessment(
     hara_study_id: str,
     assessment_id: str,
-    data: RiskAssessmentUpdate,
-    updated_by: str,
-    project_id: str,
-    db: AsyncIOMotorDatabase = Depends(get_db)
+    data:          RiskAssessmentUpdate,
+    updated_by:    str,
+    project_id:    str,
+    db:            AsyncIOMotorDatabase = Depends(get_db),
 ):
     service = RiskAssessmentService(db)
-    result = await service.update(assessment_id, data)
-    
+    result  = await service.update(assessment_id, data)
     await trigger_hara_update_webhook(
         project_id=project_id,
         user_email=updated_by,
         update_type="risk_assessment",
         hara_id=hara_study_id,
-        metadata={"changeType": "update",
-                  "hazardId": result.hazard_id,
-                  "scenarioId": result.scenario_id,
-                  },
+        metadata={
+            "changeType": "update",
+            "hazardId":   result.hazard_id,
+            "scenarioId": result.scenario_id,
+        },
     )
-    
     return result
+
 
 @router.delete(
     "/{hara_study_id}/risk-assessments/{assessment_id}",
@@ -84,13 +145,12 @@ async def update_risk_assessment(
 async def delete_risk_assessment(
     hara_study_id: str,
     assessment_id: str,
-    updated_by: str,
-    project_id: str,
-    db: AsyncIOMotorDatabase = Depends(get_db)
+    updated_by:    str,
+    project_id:    str,
+    db:            AsyncIOMotorDatabase = Depends(get_db),
 ):
     service = RiskAssessmentService(db)
-    result = await service.delete(assessment_id)
-    
+    result  = await service.delete(assessment_id)
     await trigger_hara_update_webhook(
         project_id=project_id,
         user_email=updated_by,
@@ -98,23 +158,25 @@ async def delete_risk_assessment(
         hara_id=hara_study_id,
         metadata={"changeType": "delete"},
     )
-    
     return result
+
+
+# ── Comments ──────────────────────────────────────────────────────────────────
 
 @router.post(
     "/{hara_study_id}/risk-assessments/{assessment_id}/comments",
-    response_model = RiskAssessmentResponse
+    response_model=RiskAssessmentResponse,
 )
 async def add_comment(
     hara_study_id: str,
     assessment_id: str,
-    data: AddRiskAssessmentCommentRequest,
-    updated_by: str,
-    project_id: str,
-    db: AsyncIOMotorDatabase = Depends(get_db)
+    data:          AddRiskAssessmentCommentRequest,
+    updated_by:    str,
+    project_id:    str,
+    db:            AsyncIOMotorDatabase = Depends(get_db),
 ):
     service = RiskAssessmentService(db)
-    result = await service.add_comment(assessment_id, data)
+    result  = await service.add_comment(assessment_id, data)
     await trigger_hara_update_webhook(
         project_id=project_id,
         user_email=updated_by,
@@ -124,20 +186,21 @@ async def add_comment(
     )
     return result
 
+
 @router.patch(
     "/{hara_study_id}/risk-assessments/{assessment_id}/comments",
-    response_model = RiskAssessmentResponse
+    response_model=RiskAssessmentResponse,
 )
-async def add_comment(
+async def update_comments(                          # ← fixed duplicate name
     hara_study_id: str,
     assessment_id: str,
-    comments: List[RiskAssessmentCommentInDB],
-    updated_by: str,
-    project_id: str,
-    db: AsyncIOMotorDatabase = Depends(get_db)
+    comments:      List[RiskAssessmentCommentInDB],
+    updated_by:    str,
+    project_id:    str,
+    db:            AsyncIOMotorDatabase = Depends(get_db),
 ):
     service = RiskAssessmentService(db)
-    result = await service.update_comments(assessment_id, comments)
+    result  = await service.update_comments(assessment_id, comments)
     await trigger_hara_update_webhook(
         project_id=project_id,
         user_email=updated_by,
@@ -146,6 +209,7 @@ async def add_comment(
         metadata={"changeType": "comment_update", "assessmentId": assessment_id},
     )
     return result
+
 
 @router.delete(
     "/{hara_study_id}/risk-assessments/{assessment_id}/comments/{comment_id}",
@@ -164,7 +228,6 @@ async def delete_comment(
     if not existing:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Risk assessment not found")
 
-    # Collect comment + all its descendants
     all_comments = existing.comments
 
     def collect_ids(cid: str) -> list:

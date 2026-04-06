@@ -17,6 +17,7 @@ router = APIRouter()
 
 class HARACreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
+    origin: Optional[str] = None  # "requirements" | None
 
 class HARAUpdate(BaseModel):
     name:   Optional[str] = Field(None, min_length=1, max_length=200)
@@ -87,6 +88,7 @@ async def create_hara_study(
         "created_at":   now,
         "updated_at":   now,
         "created_by":   mongo_user_id,
+        "origin":       data.origin or "manual",
     }
 
     result  = await db.hara_studies.insert_one(doc)
@@ -112,7 +114,16 @@ async def list_hara_studies(
     if not await db.projects.find_one({"_id": ObjectId(project_id)}):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
 
-    cursor = db.hara_studies.find({"project_id": project_id}).sort("updated_at", -1)
+    # cursor = db.hara_studies.find({"project_id": project_id}).sort("updated_at", -1)
+    cursor = db.hara_studies.find({
+        "project_id": project_id,
+        "$or": [
+            {"origin": {"$exists": False}},
+            {"origin": None},
+            {"origin": "manual"},
+        ],
+    }).sort("updated_at", -1)
+    
     return [
         HARAListItem(
             id        = str(doc["_id"]),
