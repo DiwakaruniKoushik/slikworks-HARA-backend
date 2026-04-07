@@ -219,7 +219,7 @@ Guidance:
 - medium confidence → plausible but conditional relationship
 - low confidence    → edge case or weak relationship; still recommended if non-trivial risk exists
 - Consider vehicle type, automation level, and all vehicle parameters when assessing relevance
-- Consider safety assumptions as constraints — if an assumption eliminates a risk, factor that in
+- Consider safety assumptions as constraints - an assumption could eliminate an obvious operating scenario for a hazard or include an operating scenario for a hazard
 - Every scenario in the input must appear exactly once in your output"""
 
 def _build_mapping_prompt(
