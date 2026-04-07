@@ -104,7 +104,8 @@ class VehicleInfoInDB(BaseModel):
     updated_by:          Optional[str]               = None
     created_at:          datetime                    = Field(default_factory=datetime.utcnow)
     updated_at:          datetime                    = Field(default_factory=datetime.utcnow)
-
+    assumptions:         List[Assumption]            = Field(default_factory=list)
+    
     model_config = ConfigDict(
         populate_by_name=True,
         arbitrary_types_allowed=True,

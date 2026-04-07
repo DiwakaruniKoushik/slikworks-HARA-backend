@@ -114,10 +114,6 @@ class RiskAssessmentRepository:
         return await self.collection.count_documents({"hara_study_id": hara_study_id})
 
     async def get_next_safety_goal_sequence(self, hara_study_id: str) -> int:
-        """
-        Returns the next global safety goal sequence number for this study.
-        Scans existing docs to find highest SG-XXX number already used.
-        """
         cursor = self.collection.find(
             {"hara_study_id": hara_study_id, "safety_goal_id": {"$ne": None}},
             {"safety_goal_id": 1}
@@ -156,9 +152,9 @@ class RiskAssessmentRepository:
                     "safe_state":     doc.get("safe_state"),
                 }
         return sorted(seen.values(), key=lambda x: x["safety_goal_id"])
-    
-    async def propogate_safe_state(
-        self, 
+
+    async def propagate_safe_state(
+        self,
         hara_study_id: str,
         safety_goal_id: str,
         safe_state: str | None,
@@ -166,16 +162,38 @@ class RiskAssessmentRepository:
         """
         Write the same safe_state to every assessment in this study
         that shares the given safety_goal_id.
-        Called when user edits safe state in the drawer.
         """
         result = await self.collection.update_many(
             {
-                "hara_study_id": hara_study_id,
+                "hara_study_id":  hara_study_id,
                 "safety_goal_id": safety_goal_id,
             },
-            {"set": {
+            {"$set": {                          # ← was "set" (bug fix)
                 "safe_state": safe_state,
                 "updated_at": datetime.utcnow(),
+            }},
+        )
+        return result.modified_count
+
+    async def propagate_safety_goal_text(
+        self,
+        hara_study_id: str,
+        safety_goal_id: str,
+        new_text: str,
+    ) -> int:
+        """
+        Update safety_goal text on every assessment sharing the same
+        safety_goal_id within this study.  Called when the user edits
+        an existing goal's wording in the drawer.
+        """
+        result = await self.collection.update_many(
+            {
+                "hara_study_id":  hara_study_id,
+                "safety_goal_id": safety_goal_id,
+            },
+            {"$set": {
+                "safety_goal": new_text,
+                "updated_at":  datetime.utcnow(),
             }},
         )
         return result.modified_count
@@ -185,9 +203,8 @@ class RiskAssessmentRepository:
     async def bulk_remap_safety_goals(
         self,
         hara_study_id: str,
-        remap: dict,  # {old_sg_id: {"new_id": str, "new_text": str, "new_safe_state": str[None]}}
+        remap: dict,  # {old_sg_id: {"new_id": str, "new_text": str, "new_safe_state": str|None}}
     ) -> int:
-        """Bulk update safety_goal_id and safety_goal text for all matching rows."""
         updated = 0
         for old_id, target in remap.items():
             result = await self.collection.update_many(

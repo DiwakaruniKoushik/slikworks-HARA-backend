@@ -15,6 +15,8 @@ from app.models.risk_assessment import (
     SafetyGoalSummary,
     PropagateSafeStateRequest,
     PropagateSafeStateResponse,
+    PropagateGoalTextRequest,
+    PropagateGoalTextResponse,
 )
 from app.services.risk_assessment_service import RiskAssessmentService
 from app.utils.webhook_helper import trigger_hara_update_webhook
@@ -29,8 +31,8 @@ router = APIRouter()
 )
 async def generate_all_risk_assessments(
     hara_study_id: str,
-    data: GenerateAllRequest,
-    db: AsyncIOMotorDatabase = Depends(get_db),
+    data:          GenerateAllRequest,
+    db:            AsyncIOMotorDatabase = Depends(get_db),
 ):
     service = RiskAssessmentService(db)
     result  = await service.generate_all(hara_study_id, force=data.force)
@@ -50,13 +52,13 @@ async def generate_all_risk_assessments(
 )
 async def get_risk_assessments(
     hara_study_id: str,
-    db: AsyncIOMotorDatabase = Depends(get_db),
+    db:            AsyncIOMotorDatabase = Depends(get_db),
 ):
     service = RiskAssessmentService(db)
     return await service.get_all(hara_study_id)
 
 
-# ── Safety goal list — used by drawer dropdown ────────────────────────────────
+# ── Safety goal list ──────────────────────────────────────────────────────────
 
 @router.get(
     "/{hara_study_id}/safety-goals",
@@ -65,9 +67,8 @@ async def get_risk_assessments(
 )
 async def get_safety_goals(
     hara_study_id: str,
-    db: AsyncIOMotorDatabase = Depends(get_db),
+    db:            AsyncIOMotorDatabase = Depends(get_db),
 ):
-    """Returns deduplicated list of safety goals for this study — used to populate the dropdown."""
     service = RiskAssessmentService(db)
     goals   = await service.repo.get_existing_safety_goals(hara_study_id)
     return [SafetyGoalSummary(**g) for g in goals]
@@ -86,10 +87,6 @@ async def propagate_safe_state(
     data:           PropagateSafeStateRequest,
     db:             AsyncIOMotorDatabase = Depends(get_db),
 ):
-    """
-    Propagates a safe state edit to all assessments in the study
-    that share the same safety_goal_id.
-    """
     service       = RiskAssessmentService(db)
     updated_count = await service.repo.propagate_safe_state(
         hara_study_id, safety_goal_id, data.safe_state
@@ -100,12 +97,48 @@ async def propagate_safe_state(
         update_type="risk_assessment",
         hara_id=hara_study_id,
         metadata={
-            "changeType":    "safe_state_propagated",
-            "safetyGoalId":  safety_goal_id,
-            "updatedCount":  updated_count,
+            "changeType":   "safe_state_propagated",
+            "safetyGoalId": safety_goal_id,
+            "updatedCount": updated_count,
         },
     )
     return PropagateSafeStateResponse(updated_count=updated_count)
+
+
+# ── Safety goal text propagation ──────────────────────────────────────────────
+
+@router.patch(
+    "/{hara_study_id}/safety-goals/{safety_goal_id}/text",
+    response_model=PropagateGoalTextResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def propagate_goal_text(
+    hara_study_id:  str,
+    safety_goal_id: str,
+    data:           PropagateGoalTextRequest,
+    db:             AsyncIOMotorDatabase = Depends(get_db),
+):
+    """
+    Updates the safety_goal text on every assessment in the study
+    that shares the given safety_goal_id.  Called when the user edits
+    an existing goal's wording in the drawer.
+    """
+    service       = RiskAssessmentService(db)
+    updated_count = await service.repo.propagate_safety_goal_text(
+        hara_study_id, safety_goal_id, data.new_text
+    )
+    await trigger_hara_update_webhook(
+        project_id=data.project_id,
+        user_email=data.updated_by,
+        update_type="risk_assessment",
+        hara_id=hara_study_id,
+        metadata={
+            "changeType":   "goal_text_propagated",
+            "safetyGoalId": safety_goal_id,
+            "updatedCount": updated_count,
+        },
+    )
+    return PropagateGoalTextResponse(updated_count=updated_count)
 
 
 # ── Assessment CRUD ───────────────────────────────────────────────────────────
@@ -191,7 +224,7 @@ async def add_comment(
     "/{hara_study_id}/risk-assessments/{assessment_id}/comments",
     response_model=RiskAssessmentResponse,
 )
-async def update_comments(                          # ← fixed duplicate name
+async def update_comments(
     hara_study_id: str,
     assessment_id: str,
     comments:      List[RiskAssessmentCommentInDB],

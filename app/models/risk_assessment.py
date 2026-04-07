@@ -1,11 +1,11 @@
 from pydantic import BaseModel, Field, ConfigDict, GetCoreSchemaHandler, model_validator
-from typing import Optional, Any, Literal,List
+from typing import Optional, Any, Literal, List
 from datetime import datetime
 from bson import ObjectId
 from pydantic_core import core_schema
 
 
-# ── Shared ObjectId helper (mirrors architecture models) ─────────────────────
+# ── Shared ObjectId helper ────────────────────────────────────────────────────
 
 class PyObjectId(ObjectId):
     @classmethod
@@ -40,9 +40,9 @@ ASILLevel            = Literal["QM", "ASIL A", "ASIL B", "ASIL C", "ASIL D"]
 AssessmentStatus     = Literal["in_progress", "in_review", "completed"]
 
 
-# ── ASIL computation (never stored from AI — always derived) ──────────────────
+# ── ASIL computation ──────────────────────────────────────────────────────────
 
-_E_MAP = {"E0":0,"E1": 1, "E2": 2, "E3": 3, "E4": 4}
+_E_MAP = {"E0": 0, "E1": 1, "E2": 2, "E3": 3, "E4": 4}
 _S_MAP = {"S0": 0, "S1": 1, "S2": 2, "S3": 3}
 _C_MAP = {"C0": 0, "C1": 1, "C2": 2, "C3": 3}
 
@@ -64,20 +64,19 @@ def compute_asil(
     return "QM"
 
 
-# ── Models ────────────────────────────────────────────────────────────────────
-#---------- Comment Models-------------------------------------
+# ── Comment models ────────────────────────────────────────────────────────────
 
 class RiskAssessmentCommentBase(BaseModel):
-    user_id: str
+    user_id:   str
     user_name: str
-    text: str
+    text:      str
     parent_id: Optional[str] = None
-    
+
 class RiskAssessmentCommentInDB(RiskAssessmentCommentBase):
-    id: str = Field(default_factory=lambda: str(ObjectId()))
+    id:        str      = Field(default_factory=lambda: str(ObjectId()))
     timestamp: datetime = Field(default_factory=datetime.utcnow)
     edited_at: Optional[datetime] = None
-    
+
 class RiskAssessmentCommentResponse(BaseModel):
     id:        str
     user_id:   str                = Field(..., serialization_alias="userId")
@@ -87,22 +86,21 @@ class RiskAssessmentCommentResponse(BaseModel):
     parent_id: Optional[str]      = Field(None, serialization_alias="parentId")
     edited_at: Optional[datetime] = Field(None, serialization_alias="editedAt")
 
-    model_config = ConfigDict(
-        populate_by_name=True,
-        serialize_by_alias=True,
-    )
-    
+    model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
+
 class AddRiskAssessmentCommentRequest(BaseModel):
-    user_id: str
+    user_id:   str
     user_name: str
-    text: str
+    text:      str
     parent_id: Optional[str] = None
 
 
+# ── Core assessment models ────────────────────────────────────────────────────
+
 class RiskAssessmentBase(BaseModel):
     hara_study_id:              str
-    hazard_id:                  str                            # e.g. "H001"
-    scenario_id:                str                            # ObjectId string
+    hazard_id:                  str
+    scenario_id:                str
     hazardous_event:            Optional[str]                  = None
     exposure:                   Optional[ExposureLevel]        = None
     exposure_rationale:         Optional[str]                  = None
@@ -112,16 +110,15 @@ class RiskAssessmentBase(BaseModel):
     controllability_rationale:  Optional[str]                  = None
     asil:                       Optional[ASILLevel]            = None
     safety_goal:                Optional[str]                  = None
-    safety_goal_id:             Optional[str]                  = None   # SG-001 global sequential
+    safety_goal_id:             Optional[str]                  = None
     safe_state:                 Optional[str]                  = None
     is_generated:               bool                           = False
     not_applicable:             Optional[bool]                 = None
     not_applicable_reason:      Optional[str]                  = None
-    status:                     Optional[AssessmentStatus]     = None   # ← NEW
+    status:                     Optional[AssessmentStatus]     = None
 
 class RiskAssessmentCreate(RiskAssessmentBase):
     pass
-
 
 class RiskAssessmentUpdate(BaseModel):
     """All fields optional — used for both AI writes and manual overrides."""
@@ -137,15 +134,14 @@ class RiskAssessmentUpdate(BaseModel):
     safe_state:                 Optional[str]                  = None
     not_applicable:             Optional[bool]                 = None
     not_applicable_reason:      Optional[str]                  = None
-    status:                     Optional[AssessmentStatus]     = None   # ← NEW
-    # NOTE: asil is intentionally excluded — always recomputed on save
-
+    status:                     Optional[AssessmentStatus]     = None
+    # NOTE: asil intentionally excluded — always recomputed on save
 
 class RiskAssessmentInDB(RiskAssessmentBase):
     id:         Optional[PyObjectId] = Field(default=None, alias="_id")
     comments:   List[RiskAssessmentCommentInDB] = Field(default_factory=list)
-    created_at: datetime             = Field(default_factory=datetime.utcnow)
-    updated_at: datetime             = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
 
     @model_validator(mode="before")
     @classmethod
@@ -171,7 +167,6 @@ class RiskAssessmentInDB(RiskAssessmentBase):
         },
     )
 
-
 class RiskAssessmentResponse(BaseModel):
     id:                         str
     hara_study_id:              str
@@ -194,8 +189,8 @@ class RiskAssessmentResponse(BaseModel):
     updated_at:                 datetime
     not_applicable:             Optional[bool]                 = None
     not_applicable_reason:      Optional[str]                  = None
-    status:                     Optional[AssessmentStatus]     = None   # ← NEW
-    
+    status:                     Optional[AssessmentStatus]     = None
+
     model_config = ConfigDict(
         from_attributes=True,
         alias_generator=lambda f: ''.join(
@@ -206,18 +201,16 @@ class RiskAssessmentResponse(BaseModel):
         by_alias=True,
     )
 
+
 # ── Safety goal list ──────────────────────────────────────────────────────────
 
 class SafetyGoalSummary(BaseModel):
-    """One entry in the study-wide safety goal list, used by the drawer dropdown."""
-    safety_goal_id: str = Field(..., serialization_alias="safetyGoalId")
-    safety_goal:    str = Field(..., serialization_alias="safetyGoal")
+    safety_goal_id: str           = Field(..., serialization_alias="safetyGoalId")
+    safety_goal:    str           = Field(..., serialization_alias="safetyGoal")
     safe_state:     Optional[str] = Field(None, serialization_alias="safeState")
-    
-    model_config = ConfigDict(
-        populate_by_name=True,
-        serialize_by_alias=True,
-    )
+
+    model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
+
 
 # ── Safe state propagation ────────────────────────────────────────────────────
 
@@ -225,24 +218,37 @@ class PropagateSafeStateRequest(BaseModel):
     safe_state: Optional[str] = Field(None, alias="safeState")
     updated_by: str           = Field(..., alias="updatedBy")
     project_id: str           = Field(..., alias="projectId")
-    
+
     model_config = ConfigDict(populate_by_name=True)
-    
+
 class PropagateSafeStateResponse(BaseModel):
     updated_count: int = Field(..., serialization_alias="updatedCount")
-    
-    model_config = ConfigDict(
-        populate_by_name=True,
-        serialize_by_alias=True,
-    )
 
-# ── Request / response shapes for the generate-all endpoint ──────────────────
+    model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
+
+
+# ── Safety goal text propagation ──────────────────────────────────────────────
+
+class PropagateGoalTextRequest(BaseModel):
+    """Propagates an edited safety goal text to all assessments sharing the goal ID."""
+    new_text:   str = Field(..., alias="newText")
+    updated_by: str = Field(..., alias="updatedBy")
+    project_id: str = Field(..., alias="projectId")
+
+    model_config = ConfigDict(populate_by_name=True)
+
+class PropagateGoalTextResponse(BaseModel):
+    updated_count: int = Field(..., serialization_alias="updatedCount")
+
+    model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
+
+
+# ── Generate all ──────────────────────────────────────────────────────────────
 
 class GenerateAllRequest(BaseModel):
-    project_id:  str
+    project_id:   str
     requested_by: str
     force:        bool = False
-
 
 class GenerateAllResponse(BaseModel):
     generated:        int

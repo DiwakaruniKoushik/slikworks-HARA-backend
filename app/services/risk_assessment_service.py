@@ -1,7 +1,6 @@
 import asyncio
 import json
 import logging
-from tokenize import group
 from typing import List, Optional
 
 from fastapi import HTTPException, status
@@ -35,58 +34,6 @@ def get_anthropic_client() -> AsyncAnthropic:
 # =============================================================================
 # PROMPTS
 # =============================================================================
-
-# _SYSTEM_PROMPT = """You are an expert ISO 26262 functional safety engineer specialising in 
-# Hazard Analysis and Risk Assessment (HARA). Your task is to analyse a hazard-scenario pair 
-# and return a structured JSON object — nothing else, no markdown, no explanation.
-
-# The exposure level and exposure rationale are already provided by the user — do NOT generate them.
-
-# Output MUST be valid JSON matching this exact schema:
-# {
-#   "not_applicable": <true|false>,
-#   "not_applicable_reason": "<one sentence explaining why this pair is not applicable, or null if applicable>",
-#   "hazardous_event": "<concise description of what can happen to the driver, passengers or traffic participants if the hazard occurs, or null if not_applicable>",
-#   "severity": "<S0|S1|S2|S3 or null if not_applicable>",
-#   "severity_rationale": "<1-2 sentences justifying the severity level, or null if not_applicable>",
-#   "controllability": "<C0|C1|C2|C3 or null if not_applicable>",
-#   "controllability_rationale": "<1-2 sentences justifying the controllability level, or null if not_applicable>",
-#   "safety_goal": "<The system shall ... safety goal statement, or null if not_applicable>",
-#   "safe_state": "<description of the safe state to be reached, or null if not_applicable>"
-# }
-
-# Not Applicable Rules:
-# - Set not_applicable=true ONLY when the hazard physically cannot manifest in this scenario,
-#   or when occurrence would have zero consequence to any person under any circumstances.
-# - Examples of genuinely not applicable: "loss of braking" in a "vehicle stationary, ignition off"
-#   scenario; "unintended acceleration" in a "pedestrian-only zone at walking speed" scenario.
-# - Do NOT use not_applicable for low-severity or low-probability cases — those must still be
-#   assessed with S0/C0/QM. Low risk is still assessed risk.
-# - When not_applicable=true: set all other fields to null except not_applicable_reason.
-# - When not_applicable=false: not_applicable_reason must be null, all other fields must be populated.
-
-# ISO 26262 scale reminders:
-# Severity:        
-# S0=no injuries, 
-# S1=light-moderate (e.g. Bumps with roadside infrastructure, Pushing over roadside post, fence, etc., Light grazing damage, Damage entering/ exiting parking space, Leaving the road without collision or rollover), 
-# S2=severe-life-threatening (e.g. Side impact with a narrow stationary object, e.g. passenger car crashing into a tree (impact to passenger cell) with very low speed, Rear/front collision with another passenger car with very low speed, Front collision (e.g. rear-ending another vehicle, semi-trailer, etc.) without passenger compartment deformation), 
-# S3=life-threatening/fatal (e.g. Side impact with a narrow stationary object, e.g. passenger car crashing into a tree (impact to passenger cell) with medium speed, Rear/front collision with another vehicle with medium speed, Front collision (e.g. rear-ending another vehicle, semi-trailer, etc.) with passenger compartment deformation)
-
-# Controllability: 
-# C0=controllable (Controllable in general), 
-# C1=simply controllable (More than 99% of the average drivers or other traffic participants are able to avoid harm), 
-# C2=normally controllable (Between 90% and 99% of the average drivers or other traffic participants are able to avoid harm), 
-# C3=difficult to control (Less than 90% of the average drivers or other traffic participants are able to avoid harm)
-
-# When vehicle information is provided, use it to inform your severity rating:
-# - A heavier or faster vehicle (e.g. heavy duty truck, high max speed) increases harm potential — lean toward higher severity.
-# - Always justify how vehicle parameters influenced your severity rating in severity_rationale.
-
-# When automation type is provided, use it to inform your controllability rating:
-# - "Driver in car - non-autonomous": full driver authority, standard controllability reasoning applies.
-# - "Driver in car - autonomous": driver may be out of the loop or have degraded situational awareness — lean toward C2 or C3 unless the scenario strongly justifies otherwise.
-# - "Driver not in car - autonomous": no human override is possible — this strongly weighs toward C3 for most hazardous events. Only rate below C3 if the scenario provides a specific technical justification.
-# - Always reference the automation type in controllability_rationale."""
 
 _SYSTEM_PROMPT = """You are an expert ISO 26262 functional safety engineer specialising in 
 Hazard Analysis and Risk Assessment (HARA). Your task is to analyse a hazard-scenario pair 
@@ -124,6 +71,17 @@ Not Applicable Rules:
   When in doubt: assess with S0, C0 → result will be QM. That is correct behaviour.
 - When not_applicable=true: set all other fields to null except not_applicable_reason.
 - When not_applicable=false: not_applicable_reason must be null, all other fields must be populated.
+
+User Assumptions:
+- The user has provided explicit assumptions about the vehicle, its environment, and operating
+  conditions. These assumptions MUST be treated as hard constraints — they define the scope
+  and context of the entire HARA study.
+- If an assumption directly restricts a scenario (e.g. "vehicle only operates below 30 km/h"),
+  apply it when estimating delta-v and severity.
+- If an assumption expands risk (e.g. "vehicle carries hazardous cargo"), lean toward higher
+  severity ratings and justify it in severity_rationale.
+- Always reference the most relevant assumption(s) in your rationale when they influenced
+  your assessment. Failure to consider assumptions is a non-conformance under ISO 26262.
 
 ISO 26262 Severity scale:
 S0 = No injuries
@@ -193,33 +151,30 @@ Safety Goal Rules:
 - If the computed ASIL is QM: set safety_goal=null and safe_state=null.
 - If ASIL is A, B, C, or D: generate a safety goal that:
   * Begins with "Prevent", "Avoid", or "Ensure"
-  * Addresses the ROOT hazardous behaviour — write at the highest abstraction level
-    that remains correct. Do not include scenario-specific details such as speed,
-    road type, weather, or operating conditions in the goal statement.
-  * Is solution-agnostic — do not reference sensors, ECUs, software, or any specific component
+  * Addresses the ROOT hazardous behaviour at the highest abstraction level
+  * Is solution-agnostic — no sensors, ECUs, software, or specific components
   * Is a single, clear, concise sentence
-  * Aim for the broadest correct statement that still meaningfully captures the hazard —
-    a goal that could apply across multiple operating scenarios for this hazard is preferred
-    over one that is tightly bound to this specific scenario
+  * Should apply across multiple operating scenarios for this hazard
 
 Safe State Rules:
 - If the computed ASIL is QM: set safe_state=null.
 - If ASIL is A, B, C, or D: generate a safe state that:
-  * Describes the condition of the vehicle in which there is no unreasonable risk
+  * Describes the vehicle condition with no unreasonable risk
   * Is written at a high abstraction level — no scenario-specific details
-  * Is solution-agnostic — no specific components or implementation mechanisms
-  * Is a single, clear, concise sentence
-  * Reflects a predictable and achievable vehicle response to mitigate the hazard"""
+  * Is solution-agnostic
+  * Is a single, clear, concise sentence"""
+
 
 def _build_user_prompt(
-    hazard_id: str,
-    hazard_name: str,
-    hazard_description: str,
+    hazard_id:            str,
+    hazard_name:          str,
+    hazard_description:   str,
     scenario_description: str,
-    exposure: str,
-    exposure_rationale: str,
-    vehicle_info: dict,
-    automation_type: str,
+    exposure:             str,
+    exposure_rationale:   str,
+    vehicle_info:         dict,
+    automation_type:      str,
+    assumptions:          list[str],
 ) -> str:
     vehicle_block = ""
     if vehicle_info:
@@ -232,14 +187,22 @@ def _build_user_prompt(
             lines.append(f"  Max Acceleration: {vehicle_info['max_acceleration']} m/s²")
         if vehicle_info.get("max_deceleration") is not None:
             lines.append(f"  Max Deceleration: {vehicle_info['max_deceleration']} m/s²")
-        if vehicle_info.get("max_steering_angle") is not None:
-            lines.append(f"  Max Steering Angle: {vehicle_info['max_steering_angle']}°")
         if lines:
             vehicle_block = "\nVehicle Information:\n" + "\n".join(lines)
 
     automation_block = ""
     if automation_type:
         automation_block = f"\nVehicle Automation Type: {automation_type}"
+
+    # ── Assumptions block — injected as hard constraints ──────────────────────
+    assumptions_block = ""
+    if assumptions:
+        lines = [f"  {i+1}. {a}" for i, a in enumerate(assumptions)]
+        assumptions_block = (
+            "\nUser-Defined Assumptions (MUST be treated as hard constraints — "
+            "reference the most relevant ones in your rationale):\n"
+            + "\n".join(lines)
+        )
 
     return f"""Hazard ID: {hazard_id}
 Hazard Name: {hazard_name}
@@ -248,7 +211,7 @@ Operating Scenario: {scenario_description}
 
 User-provided Exposure Level: {exposure}
 User-provided Exposure Rationale: {exposure_rationale}
-{vehicle_block}{automation_block}
+{vehicle_block}{automation_block}{assumptions_block}
 
 Perform the HARA assessment for this hazard-scenario pair."""
 
@@ -275,23 +238,18 @@ Return ONLY a valid JSON array — no markdown, no explanation, no preamble:
 Merging rules:
 - Merge aggressively: if two goals address the same root hazardous behaviour, merge them
   even if the wording or scenario context differs slightly.
-  The test is: would a single canonical goal reasonably and correctly cover all member pairs?
-  If yes, merge.
 - Do NOT merge goals that address fundamentally different hazardous behaviours.
-  Examples that must never merge: "loss of steering control" with "unintended acceleration",
-  or "unintended braking" with "door opening while moving".
 - Every safety goal ID in the input must appear in exactly one group in the output.
 - A group with one member means that goal is unique — still include it.
 
 Output quality rules:
 - canonical_goal must begin with "Prevent", "Avoid", or "Ensure"
 - canonical_goal must address the root hazardous behaviour, not a specific scenario
-- canonical_goal must be solution-agnostic — no sensors, ECUs, software, or specific components
+- canonical_goal must be solution-agnostic
 - canonical_goal must be a single, clear, concise sentence at high abstraction level
-- canonical_safe_state must describe the vehicle condition in which there is no unreasonable risk
+- canonical_safe_state must describe the vehicle condition with no unreasonable risk
 - canonical_safe_state must be solution-agnostic and not reference specific scenarios
-- canonical_safe_state must be a single, clear, concise sentence
-- Pick or synthesise the best-worded statements from the group members for both fields"""
+- canonical_safe_state must be a single, clear, concise sentence"""
 
 
 def _build_dedup_prompt(goals: list[dict]) -> str:
@@ -367,28 +325,25 @@ class RiskAssessmentService:
     # ── Pass 2: deduplication ─────────────────────────────────────────────────
 
     async def _deduplicate_safety_goals(self, hara_study_id: str) -> None:
-        """
-        Pass 2: fetch all generated goals, ask AI to identify duplicates,
-        apply merge map, then renumber cleanly SG-001, SG-002, ...
-        """
-
         def sg_sort_key(sg_id: str) -> int:
             try:
                 return int(sg_id.split("-")[1])
             except (IndexError, ValueError):
                 return 9999
 
-        # ── 1. Fetch all distinct goals ───────────────────────────────────────
         goals = await self.repo.get_existing_safety_goals(hara_study_id)
         if len(goals) <= 1:
             if len(goals) == 1 and goals[0]["safety_goal_id"] != "SG-001":
                 await self.repo.bulk_remap_safety_goals(
                     hara_study_id,
-                    {goals[0]["safety_goal_id"]: {"new_id": "SG-001", "new_text": goals[0]["safety_goal"]}},
+                    {goals[0]["safety_goal_id"]: {
+                        "new_id":         "SG-001",
+                        "new_text":       goals[0]["safety_goal"],
+                        "new_safe_state": goals[0].get("safe_state"),
+                    }},
                 )
             return
 
-        # ── 2. Single AI call ─────────────────────────────────────────────────
         client = get_anthropic_client()
         prompt = _build_dedup_prompt(goals)
 
@@ -417,13 +372,11 @@ class RiskAssessmentService:
             logger.error(f"Dedup AI returned malformed JSON: {raw[:300]}")
             return
 
-        # ── 3. Build merge map ────────────────────────────────────────────────
         merge_remap: dict[str, dict] = {}
-
         for group in groups:
             member_ids           = group.get("member_ids", [])
             canonical_text       = group.get("canonical_goal", "")
-            canonical_safe_state = group.get("canonical_safe_state")  # ← add
+            canonical_safe_state = group.get("canonical_safe_state")
             if not member_ids:
                 continue
             canonical_id = min(member_ids, key=sg_sort_key)
@@ -431,13 +384,12 @@ class RiskAssessmentService:
                 merge_remap[mid] = {
                     "new_id":         canonical_id,
                     "new_text":       canonical_text,
-                    "new_safe_state": canonical_safe_state,  # ← add
+                    "new_safe_state": canonical_safe_state,
                 }
 
         if merge_remap:
             await self.repo.bulk_remap_safety_goals(hara_study_id, merge_remap)
 
-        # ── 4. Renumber all distinct goal IDs cleanly ─────────────────────────
         goals_after        = await self.repo.get_existing_safety_goals(hara_study_id)
         goals_after_sorted = sorted(goals_after, key=lambda g: sg_sort_key(g["safety_goal_id"]))
 
@@ -448,7 +400,7 @@ class RiskAssessmentService:
                 renumber_remap[g["safety_goal_id"]] = {
                     "new_id":         new_id,
                     "new_text":       g["safety_goal"],
-                    "new_safe_state": g.get("safe_state"),  # ← add
+                    "new_safe_state": g.get("safe_state"),
                 }
 
         if renumber_remap:
@@ -469,12 +421,14 @@ class RiskAssessmentService:
         safety_goal_sequence: int,
         vehicle_info:         dict,
         automation_type:      str,
+        assumptions:          list[str],        # ← NEW
     ) -> RiskAssessmentResponse:
         client = get_anthropic_client()
         prompt = _build_user_prompt(
             hazard_id, hazard_name, hazard_description,
             scenario_description, exposure, exposure_rationale,
             vehicle_info, automation_type,
+            assumptions,                        # ← NEW
         )
 
         message = await client.messages.create(
@@ -493,7 +447,6 @@ class RiskAssessmentService:
 
         existing = await self.repo.get_by_hazard_scenario(hara_study_id, hazard_id, scenario_id)
 
-        # ── Not applicable path ───────────────────────────────────────────────
         if ai_data.get("not_applicable"):
             logger.info(
                 f"ℹ️ Pair {hazard_id}/{scenario_id} marked not applicable: "
@@ -528,7 +481,6 @@ class RiskAssessmentService:
                 created = await self.repo.create(create_data)
                 return self._to_response(created)
 
-        # ── Normal assessment path ────────────────────────────────────────────
         s     = ai_data.get("severity")
         c     = ai_data.get("controllability")
         asil: Optional[ASILLevel] = compute_asil(exposure, s, c) if (s and c) else None
@@ -580,7 +532,7 @@ class RiskAssessmentService:
                 detail="No hazards found. Add hazards before generating risk assessments.",
             )
 
-        # ── 2. Load mappings → hazard_id: [scenario_ids] ─────────────────────
+        # ── 2. Load mappings ──────────────────────────────────────────────────
         mapping_docs = await self.mappings_col.find(
             {"hara_study_id": hara_study_id}
         ).to_list(length=None)
@@ -591,7 +543,6 @@ class RiskAssessmentService:
             hid = m.get("hazard_id")
             for sid in m.get("operating_scenario_ids", []):
                 hazard_to_scenarios.setdefault(hid, []).append(str(sid))
-        print(f"🔍 hazard_to_scenarios: {hazard_to_scenarios}")
 
         # ── 3. Load scenarios ─────────────────────────────────────────────────
         scenario_docs = await self.scenarios_col.find(
@@ -600,10 +551,20 @@ class RiskAssessmentService:
         print(f"🔍 Scenarios found: {len(scenario_docs)}")
         scenario_map = {str(s["_id"]): s for s in scenario_docs}
 
-        # ── 4. Load vehicle info ──────────────────────────────────────────────
+        # ── 4. Load vehicle info + extract assumptions ────────────────────────
         vehicle_info_doc = await self.studies_col.find_one({"hara_study_id": hara_study_id})
         vehicle_info     = vehicle_info_doc or {}
         automation_type  = vehicle_info.get("automation_type", "")
+
+        # Extract assumption descriptions — these are passed to every pair prompt
+        raw_assumptions = vehicle_info.get("assumptions") or []
+        assumptions: list[str] = [
+            a.get("description", "")
+            for a in raw_assumptions
+            if isinstance(a, dict) and a.get("description", "").strip()
+        ]
+        if assumptions:
+            print(f"🔍 Assumptions loaded: {len(assumptions)}")
 
         # ── 5. Build task list ────────────────────────────────────────────────
         next_sg          = await self.repo.get_next_safety_goal_sequence(hara_study_id)
@@ -616,22 +577,14 @@ class RiskAssessmentService:
             mongo_id     = str(hazard["_id"])
             scenario_ids = hazard_to_scenarios.get(mongo_id, [])
             hid          = hazard.get("hazard_id") or mongo_id
-            print(f"🔍 Hazard mongo_id={mongo_id}, matched={len(scenario_ids)} scenarios")
 
             for sid in scenario_ids:
                 scenario = scenario_map.get(sid)
                 if not scenario:
                     continue
 
-                existing = await self.repo.get_by_hazard_scenario(hara_study_id, hid, sid)
-
-                # if existing and existing.is_generated:
-                #     skipped += 1
-                #     continue
-
                 exposure           = scenario.get("exposure")
                 exposure_rationale = scenario.get("exposure_rationale")
-                print(f"🔍 Pair {hid}/{sid}: exposure={exposure}, existing={existing is not None}")
 
                 if not exposure:
                     logger.warning(f"⚠️ Skipping {hid}/{sid} — exposure not set by user")
@@ -650,6 +603,7 @@ class RiskAssessmentService:
                     sg_counter,
                     vehicle_info,
                     automation_type,
+                    assumptions,               # ← NEW — passed to every task
                 ))
                 sg_counter += 1
 
@@ -671,7 +625,6 @@ class RiskAssessmentService:
                 return await self._generate_single(*args), None
             except Exception as exc:
                 logger.error(f"❌ Generation failed for {args[1]}/{args[4]}: {exc}")
-                print(f"❌ GENERATION ERROR: {exc}")
                 import traceback
                 traceback.print_exc()
                 return None, str(exc)
@@ -690,7 +643,6 @@ class RiskAssessmentService:
                     not_applicable_count += 1
 
         # ── 7. Pass 2: deduplicate and renumber safety goals ──────────────────
-        # Only run if at least one applicable assessment was generated
         applicable_count = len(generated_items) - not_applicable_count
         if applicable_count > 0:
             try:
@@ -700,12 +652,6 @@ class RiskAssessmentService:
 
         # ── 8. Return final state ─────────────────────────────────────────────
         all_assessments = await self.repo.get_by_study(hara_study_id)
-
-        print(
-            f"🔍 Generation complete — generated={len(generated_items)}, "
-            f"not_applicable={not_applicable_count}, skipped={skipped}, "
-            f"failed={failed_count}, missing_exposure={missing_exposure}"
-        )
 
         return GenerateAllResponse(
             generated=len(generated_items),
@@ -722,7 +668,7 @@ class RiskAssessmentService:
         return [self._to_response(a) for a in assessments]
 
     async def update(
-    self, assessment_id: str, data: RiskAssessmentUpdate
+        self, assessment_id: str, data: RiskAssessmentUpdate
     ) -> RiskAssessmentResponse:
         existing = await self.repo.get_by_id(assessment_id)
         if not existing:
@@ -731,17 +677,14 @@ class RiskAssessmentService:
                 detail="Risk assessment not found",
             )
 
-        # Only include fields explicitly passed in the request — respects False and null
         changes = {
             k: v for k, v in data.model_dump().items()
             if k in data.model_fields_set
         }
 
-        # Auto-assign SG ID when user creates a new goal with no existing ID
         if (
             "safety_goal" in changes
             and not changes.get("safety_goal_id")
-            #and not (existing.safety_goal_id)
         ):
             next_seq = await self.repo.get_next_safety_goal_sequence(existing.hara_study_id)
             changes["safety_goal_id"] = f"SG-{next_seq:03d}"
