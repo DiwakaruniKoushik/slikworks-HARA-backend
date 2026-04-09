@@ -52,6 +52,10 @@ def compute_asil(
     severity: SeverityLevel,
     controllability: ControllabilityLevel,
 ) -> ASILLevel:
+    # S0 = no injuries, C0 = fully controllable — always QM regardless of exposure
+    if severity == "S0" or controllability == "C0":
+        return "QM"
+
     total = _E_MAP[exposure] + _S_MAP[severity] + _C_MAP[controllability]
     if total >= 10:
         return "ASIL D"
