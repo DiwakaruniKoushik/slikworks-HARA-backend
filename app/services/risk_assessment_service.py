@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 from typing import List, Optional
 
 from fastapi import HTTPException, status
@@ -24,11 +25,50 @@ from app.repos.risk_assessment_repo import RiskAssessmentRepository
 
 logger = logging.getLogger(__name__)
 
+# ── Batch size for parallel AI calls ─────────────────────────────────────────
+# Keeps us well under Anthropic's RPM/TPM rate limits even with large studies.
+# 89 scenarios → 9 batches of 10, sequential between batches.
+_GENERATION_BATCH_SIZE = 10
+
 
 def get_anthropic_client() -> AsyncAnthropic:
     if not settings.ANTHROPIC_API_KEY:
         raise ValueError("ANTHROPIC_API_KEY environment variable is not set")
     return AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
+
+
+# =============================================================================
+# JSON extraction helper
+# =============================================================================
+
+def _extract_json(raw: str) -> dict:
+    """
+    Robustly extract a JSON object from an AI response.
+    Handles:
+    - Bare JSON
+    - ```json ... ``` fences
+    - Leading/trailing whitespace
+    - Truncated responses (raises ValueError so the caller can retry or skip)
+    """
+    text = raw.strip()
+
+    # Strip markdown fences
+    if text.startswith("```"):
+        parts = text.split("```")
+        if len(parts) >= 2:
+            inner = parts[1]
+            if inner.startswith("json"):
+                inner = inner[4:]
+            text = inner.strip()
+
+    # Find first { and last } to be resilient to any preamble/postamble
+    start = text.find("{")
+    end   = text.rfind("}")
+    if start == -1 or end == -1 or end < start:
+        raise ValueError(f"No JSON object found in response: {text[:200]}")
+
+    candidate = text[start:end + 1]
+    return json.loads(candidate)
 
 
 # =============================================================================
@@ -90,8 +130,7 @@ S2 = Severe to life-threatening injuries (survival probable)
 S3 = Life-threatening to fatal injuries (survival uncertain or unlikely)
 
 Severity must be grounded in delta-velocity (closing speed between the vehicle and the struck
-object/person). Use the following thresholds as your primary reference — always reason about
-the likely delta-v given the scenario, the vehicle's max speed, and the specific hazardous event:
+object/person). Use the following thresholds as your primary reference:
 
   Front-end collisions (vehicle vs vehicle / infrastructure):
     S3 if delta-v > 40 km/h
@@ -123,17 +162,14 @@ the likely delta-v given the scenario, the vehicle's max speed, and the specific
     S1 if 10 km/h < delta-v ≤ 23 km/h
     S0 if delta-v ≤ 10 km/h
 
-When the scenario does not involve a direct collision (e.g. loss of control with no impact,
-driver startled but regains control), apply the S0–S3 descriptors directly without delta-v.
+When the scenario does not involve a direct collision, apply S0–S3 descriptors directly.
 
-When vehicle information is provided, use it to inform your delta-v estimates:
-- A heavier or faster vehicle (e.g. heavy duty truck, high max speed) increases closing speed
-  and energy transfer — estimate a higher delta-v and lean toward higher severity.
-- Always state in severity_rationale how the vehicle type and max speed influenced your
-  delta-v estimate and severity rating.
+When vehicle information is provided:
+- A heavier or faster vehicle increases closing speed — lean toward higher severity.
+- Always state in severity_rationale how vehicle type and max speed influenced delta-v.
 
-In severity_rationale: state the collision type, estimate the likely delta-v range given the
-scenario and vehicle parameters, cite the applicable threshold, and state the resulting severity.
+In severity_rationale: state the collision type, estimate the likely delta-v range, cite the
+applicable threshold, and state the resulting severity.
 
 Controllability:
 C0 = Controllable in general
@@ -141,10 +177,10 @@ C1 = Simply controllable (>99% of average drivers/participants can avoid harm)
 C2 = Normally controllable (90–99% of average drivers/participants can avoid harm)
 C3 = Difficult to control (<90% of average drivers/participants can avoid harm)
 
-When automation type is provided, use it to inform your controllability rating:
-- "Driver in car - non-autonomous": full driver authority, standard controllability reasoning applies.
-- "Driver in car - autonomous": driver may be out of the loop or have degraded situational awareness — lean toward C2 or C3 unless the scenario strongly justifies otherwise.
-- "Driver not in car - autonomous": no human override is possible — this strongly weighs toward C3 for most hazardous events. Only rate below C3 if the scenario provides a specific technical justification.
+When automation type is provided:
+- "Driver in car - non-autonomous": standard controllability reasoning applies.
+- "Driver in car - autonomous": lean toward C2 or C3.
+- "Driver not in car - autonomous": strongly weighs toward C3 for most hazardous events.
 - Always reference the automation type in controllability_rationale.
 
 Safety Goal Rules:
@@ -152,15 +188,14 @@ Safety Goal Rules:
 - If ASIL is A, B, C, or D: generate a safety goal that:
   * Begins with "Prevent", "Avoid", or "Ensure"
   * Addresses the ROOT hazardous behaviour at the highest abstraction level
-  * Is solution-agnostic — no sensors, ECUs, software, or specific components
+  * Is solution-agnostic
   * Is a single, clear, concise sentence
-  * Should apply across multiple operating scenarios for this hazard
 
 Safe State Rules:
 - If the computed ASIL is QM: set safe_state=null.
 - If ASIL is A, B, C, or D: generate a safe state that:
   * Describes the vehicle condition with no unreasonable risk
-  * Is written at a high abstraction level — no scenario-specific details
+  * Is written at a high abstraction level
   * Is solution-agnostic
   * Is a single, clear, concise sentence"""
 
@@ -194,7 +229,6 @@ def _build_user_prompt(
     if automation_type:
         automation_block = f"\nVehicle Automation Type: {automation_type}"
 
-    # ── Assumptions block — injected as hard constraints ──────────────────────
     assumptions_block = ""
     if assumptions:
         lines = [f"  {i+1}. {a}" for i, a in enumerate(assumptions)]
@@ -223,8 +257,7 @@ Perform the HARA assessment for this hazard-scenario pair."""
 _DEDUP_SYSTEM_PROMPT = """You are an expert ISO 26262 functional safety engineer.
 You are given a list of safety goals and their associated safe states generated for a HARA study.
 Your task is to identify groups of goals that express the same or sufficiently similar safety
-intent and consolidate them — the goal is to produce the minimum number of distinct safety goals
-that are still technically correct and complete.
+intent and consolidate them.
 
 Return ONLY a valid JSON array — no markdown, no explanation, no preamble:
 [
@@ -236,20 +269,15 @@ Return ONLY a valid JSON array — no markdown, no explanation, no preamble:
 ]
 
 Merging rules:
-- Merge aggressively: if two goals address the same root hazardous behaviour, merge them
-  even if the wording or scenario context differs slightly.
+- Merge aggressively: if two goals address the same root hazardous behaviour, merge them.
 - Do NOT merge goals that address fundamentally different hazardous behaviours.
 - Every safety goal ID in the input must appear in exactly one group in the output.
 - A group with one member means that goal is unique — still include it.
 
 Output quality rules:
 - canonical_goal must begin with "Prevent", "Avoid", or "Ensure"
-- canonical_goal must address the root hazardous behaviour, not a specific scenario
-- canonical_goal must be solution-agnostic
-- canonical_goal must be a single, clear, concise sentence at high abstraction level
-- canonical_safe_state must describe the vehicle condition with no unreasonable risk
-- canonical_safe_state must be solution-agnostic and not reference specific scenarios
-- canonical_safe_state must be a single, clear, concise sentence"""
+- canonical_goal must be solution-agnostic, single sentence, high abstraction
+- canonical_safe_state must be solution-agnostic, single sentence"""
 
 
 def _build_dedup_prompt(goals: list[dict]) -> str:
@@ -258,7 +286,7 @@ def _build_dedup_prompt(goals: list[dict]) -> str:
         lines.append(f"  {g['safety_goal_id']}:")
         lines.append(f"    Goal:       {g['safety_goal']}")
         lines.append(f"    Safe State: {g.get('safe_state') or 'Not defined'}")
-    lines.append("\nIdentify duplicate/overlapping goals and return merge groups with canonical goal and safe state.")
+    lines.append("\nIdentify duplicate/overlapping goals and return merge groups.")
     return "\n".join(lines)
 
 
@@ -274,7 +302,7 @@ class RiskAssessmentService:
         self.mappings_col  = db["hara_mappings"]
         self.studies_col   = db["hara_vehicle_info"]
 
-    # ── Serialisation helper ──────────────────────────────────────────────────
+    # ── Serialisation ─────────────────────────────────────────────────────────
 
     def _to_response(self, assessment) -> RiskAssessmentResponse:
         data = assessment.model_dump(by_alias=True)
@@ -284,7 +312,7 @@ class RiskAssessmentService:
             data["id"] = str(data["id"])
         return RiskAssessmentResponse(**data)
 
-    # ── ASIL recompute helper ─────────────────────────────────────────────────
+    # ── ASIL recompute ────────────────────────────────────────────────────────
 
     @staticmethod
     def _recompute_asil(changes: dict, existing) -> dict:
@@ -295,7 +323,7 @@ class RiskAssessmentService:
             changes["asil"] = compute_asil(e, s, c)
         return changes
 
-    # ── Comment helpers ───────────────────────────────────────────────────────
+    # ── Comments ──────────────────────────────────────────────────────────────
 
     async def add_comment(
         self, assessment_id: str, data: AddRiskAssessmentCommentRequest
@@ -304,17 +332,13 @@ class RiskAssessmentService:
         if not existing:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Risk assessment not found")
         comment = RiskAssessmentCommentInDB(
-            user_id=data.user_id,
-            user_name=data.user_name,
-            text=data.text,
-            parent_id=data.parent_id,
+            user_id=data.user_id, user_name=data.user_name,
+            text=data.text, parent_id=data.parent_id,
         )
         updated = await self.repo.add_comment(assessment_id, comment)
         return self._to_response(updated)
 
-    async def update_comments(
-        self, assessment_id: str, comments: list
-    ) -> RiskAssessmentResponse:
+    async def update_comments(self, assessment_id: str, comments: list) -> RiskAssessmentResponse:
         existing = await self.repo.get_by_id(assessment_id)
         if not existing:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Risk assessment not found")
@@ -337,8 +361,7 @@ class RiskAssessmentService:
                 await self.repo.bulk_remap_safety_goals(
                     hara_study_id,
                     {goals[0]["safety_goal_id"]: {
-                        "new_id":         "SG-001",
-                        "new_text":       goals[0]["safety_goal"],
+                        "new_id": "SG-001", "new_text": goals[0]["safety_goal"],
                         "new_safe_state": goals[0].get("safe_state"),
                     }},
                 )
@@ -349,11 +372,9 @@ class RiskAssessmentService:
 
         try:
             message = await client.messages.create(
-                model       = "claude-sonnet-4-20250514",
-                max_tokens  = 2048,
-                temperature = 0,
-                system      = _DEDUP_SYSTEM_PROMPT,
-                messages    = [{"role": "user", "content": prompt}],
+                model="claude-sonnet-4-20250514", max_tokens=2048, temperature=0,
+                system=_DEDUP_SYSTEM_PROMPT,
+                messages=[{"role": "user", "content": prompt}],
             )
         except Exception as exc:
             logger.error(f"Dedup AI call failed: {exc}")
@@ -382,8 +403,7 @@ class RiskAssessmentService:
             canonical_id = min(member_ids, key=sg_sort_key)
             for mid in member_ids:
                 merge_remap[mid] = {
-                    "new_id":         canonical_id,
-                    "new_text":       canonical_text,
+                    "new_id": canonical_id, "new_text": canonical_text,
                     "new_safe_state": canonical_safe_state,
                 }
 
@@ -398,8 +418,7 @@ class RiskAssessmentService:
             new_id = f"SG-{i:03d}"
             if g["safety_goal_id"] != new_id:
                 renumber_remap[g["safety_goal_id"]] = {
-                    "new_id":         new_id,
-                    "new_text":       g["safety_goal"],
+                    "new_id": new_id, "new_text": g["safety_goal"],
                     "new_safe_state": g.get("safe_state"),
                 }
 
@@ -421,66 +440,62 @@ class RiskAssessmentService:
         safety_goal_sequence: int,
         vehicle_info:         dict,
         automation_type:      str,
-        assumptions:          list[str],        # ← NEW
+        assumptions:          list[str],
+        existing,
     ) -> RiskAssessmentResponse:
         client = get_anthropic_client()
         prompt = _build_user_prompt(
             hazard_id, hazard_name, hazard_description,
             scenario_description, exposure, exposure_rationale,
-            vehicle_info, automation_type,
-            assumptions,                        # ← NEW
+            vehicle_info, automation_type, assumptions,
         )
 
         message = await client.messages.create(
-            model      = "claude-sonnet-4-20250514",
-            max_tokens = 1024,
-            system     = _SYSTEM_PROMPT,
-            messages   = [{"role": "user", "content": prompt}],
+            model="claude-sonnet-4-20250514", max_tokens=1024,
+            system=_SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": prompt}],
         )
 
         raw = message.content[0].text.strip()
-        if raw.startswith("```"):
-            raw = raw.split("```")[1]
-            if raw.startswith("json"):
-                raw = raw[4:]
-        ai_data = json.loads(raw)
 
-        existing = await self.repo.get_by_hazard_scenario(hara_study_id, hazard_id, scenario_id)
+        try:
+            ai_data = _extract_json(raw)
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                f"Malformed JSON for hazard {hazard_id}/{scenario_id}: {raw[:120]}"
+            ) from exc
 
+        # ── Not applicable ────────────────────────────────────────────────────
         if ai_data.get("not_applicable"):
-            logger.info(
-                f"ℹ️ Pair {hazard_id}/{scenario_id} marked not applicable: "
-                f"{ai_data.get('not_applicable_reason')}"
-            )
+            logger.info(f"ℹ️ Pair {hazard_id}/{scenario_id} marked N/A: {ai_data.get('not_applicable_reason')}")
             changes = {
-                "exposure":                  exposure,
-                "exposure_rationale":        exposure_rationale,
-                "not_applicable":            True,
-                "not_applicable_reason":     ai_data.get("not_applicable_reason"),
-                "hazardous_event":           None,
-                "severity":                  None,
-                "severity_rationale":        None,
-                "controllability":           None,
+                "exposure":              exposure,
+                "exposure_rationale":    exposure_rationale,
+                "not_applicable":        True,
+                "not_applicable_reason": ai_data.get("not_applicable_reason"),
+                "hazardous_event":       None,
+                "severity":              None,
+                "severity_rationale":    None,
+                "controllability":       None,
                 "controllability_rationale": None,
-                "asil":                      None,
-                "safety_goal":               None,
-                "safety_goal_id":            None,
-                "safe_state":                None,
-                "is_generated":              True,
+                "asil":                  None,
+                "safety_goal":           None,
+                "safety_goal_id":        None,
+                "safe_state":            None,
+                "is_generated":          True,
+                "status":                "in_progress",
             }
             if existing:
                 updated = await self.repo.update_fields(str(existing.id), changes)
                 return self._to_response(updated)
             else:
-                create_data = RiskAssessmentCreate(
-                    hara_study_id=hara_study_id,
-                    hazard_id=hazard_id,
-                    scenario_id=scenario_id,
-                    **changes,
-                )
-                created = await self.repo.create(create_data)
+                created = await self.repo.create(RiskAssessmentCreate(
+                    hara_study_id=hara_study_id, hazard_id=hazard_id,
+                    scenario_id=scenario_id, **changes,
+                ))
                 return self._to_response(created)
 
+        # ── Normal assessment ─────────────────────────────────────────────────
         s     = ai_data.get("severity")
         c     = ai_data.get("controllability")
         asil: Optional[ASILLevel] = compute_asil(exposure, s, c) if (s and c) else None
@@ -501,22 +516,22 @@ class RiskAssessmentService:
             "safety_goal_id":            sg_id,
             "safe_state":                ai_data.get("safe_state"),
             "is_generated":              True,
+            # All newly generated assessments start as in_progress
+            # so engineers can track their review workflow.
+            "status":                    "in_progress",
         }
 
         if existing:
             updated = await self.repo.update_fields(str(existing.id), changes)
             return self._to_response(updated)
         else:
-            create_data = RiskAssessmentCreate(
-                hara_study_id=hara_study_id,
-                hazard_id=hazard_id,
-                scenario_id=scenario_id,
-                **changes,
-            )
-            created = await self.repo.create(create_data)
+            created = await self.repo.create(RiskAssessmentCreate(
+                hara_study_id=hara_study_id, hazard_id=hazard_id,
+                scenario_id=scenario_id, **changes,
+            ))
             return self._to_response(created)
 
-    # ── Generate all (two-pass) ───────────────────────────────────────────────
+    # ── Generate all (two-pass, batched) ──────────────────────────────────────
 
     async def generate_all(self, hara_study_id: str, force: bool = False) -> GenerateAllResponse:
 
@@ -536,7 +551,6 @@ class RiskAssessmentService:
         mapping_docs = await self.mappings_col.find(
             {"hara_study_id": hara_study_id}
         ).to_list(length=None)
-        print(f"🔍 Mappings found: {len(mapping_docs)}")
 
         hazard_to_scenarios: dict[str, list[str]] = {}
         for m in mapping_docs:
@@ -548,25 +562,28 @@ class RiskAssessmentService:
         scenario_docs = await self.scenarios_col.find(
             {"hara_study_id": hara_study_id}
         ).to_list(length=None)
-        print(f"🔍 Scenarios found: {len(scenario_docs)}")
         scenario_map = {str(s["_id"]): s for s in scenario_docs}
 
-        # ── 4. Load vehicle info + extract assumptions ────────────────────────
+        # ── 4. Load vehicle info ──────────────────────────────────────────────
         vehicle_info_doc = await self.studies_col.find_one({"hara_study_id": hara_study_id})
         vehicle_info     = vehicle_info_doc or {}
         automation_type  = vehicle_info.get("automation_type", "")
 
-        # Extract assumption descriptions — these are passed to every pair prompt
         raw_assumptions = vehicle_info.get("assumptions") or []
         assumptions: list[str] = [
             a.get("description", "")
             for a in raw_assumptions
             if isinstance(a, dict) and a.get("description", "").strip()
         ]
-        if assumptions:
-            print(f"🔍 Assumptions loaded: {len(assumptions)}")
 
-        # ── 5. Build task list ────────────────────────────────────────────────
+        # ── 5. Load ALL existing assessments upfront (one DB call) ────────────
+        existing_docs = await self.repo.get_by_study(hara_study_id)
+        existing_map: dict[str, object] = {
+            f"{a.hazard_id}:{a.scenario_id}": a
+            for a in existing_docs
+        }
+
+        # ── 6. Build task list — skip already-generated pairs ─────────────────
         next_sg          = await self.repo.get_next_safety_goal_sequence(hara_study_id)
         sg_counter       = next_sg
         tasks            = []
@@ -587,8 +604,16 @@ class RiskAssessmentService:
                 exposure_rationale = scenario.get("exposure_rationale")
 
                 if not exposure:
-                    logger.warning(f"⚠️ Skipping {hid}/{sid} — exposure not set by user")
+                    logger.warning(f"⚠️ Skipping {hid}/{sid} — exposure not set")
                     missing_exposure += 1
+                    continue
+
+                existing = existing_map.get(f"{hid}:{sid}")
+
+                # Skip pairs already generated unless force=True.
+                # New pairs (no existing doc) always run.
+                if existing and existing.is_generated and not force:
+                    skipped += 1
                     continue
 
                 tasks.append((
@@ -603,33 +628,36 @@ class RiskAssessmentService:
                     sg_counter,
                     vehicle_info,
                     automation_type,
-                    assumptions,               # ← NEW — passed to every task
+                    assumptions,
+                    existing,
                 ))
                 sg_counter += 1
 
-        print(f"🔍 Final — tasks={len(tasks)}, skipped={skipped}, missing_exposure={missing_exposure}")
+        print(f"🔍 tasks={len(tasks)}, skipped={skipped}, missing_exposure={missing_exposure}")
 
         if not tasks:
-            existing_all = await self.repo.get_by_study(hara_study_id)
+            all_assessments = await self.repo.get_by_study(hara_study_id)
             return GenerateAllResponse(
-                generated=0,
-                skipped=skipped,
-                failed=0,
+                generated=0, skipped=skipped, failed=0,
                 missing_exposure=missing_exposure,
-                results=[self._to_response(r) for r in existing_all],
+                results=[self._to_response(r) for r in all_assessments],
             )
 
-        # ── 6. Pass 1: parallel generation ───────────────────────────────────
+        # ── 7. Pass 1: batched parallel generation ────────────────────────────
         async def _safe_generate(args):
             try:
                 return await self._generate_single(*args), None
             except Exception as exc:
                 logger.error(f"❌ Generation failed for {args[1]}/{args[4]}: {exc}")
-                import traceback
-                traceback.print_exc()
                 return None, str(exc)
 
-        raw_results = await asyncio.gather(*[_safe_generate(t) for t in tasks])
+        raw_results = []
+        for batch_start in range(0, len(tasks), _GENERATION_BATCH_SIZE):
+            batch = tasks[batch_start: batch_start + _GENERATION_BATCH_SIZE]
+            batch_results = await asyncio.gather(*[_safe_generate(t) for t in batch])
+            raw_results.extend(batch_results)
+            print(f"🔍 Batch {batch_start // _GENERATION_BATCH_SIZE + 1} complete "
+                  f"({batch_start + len(batch)}/{len(tasks)})")
 
         generated_items      = []
         not_applicable_count = 0
@@ -642,7 +670,7 @@ class RiskAssessmentService:
                 if result and getattr(result, "not_applicable", False):
                     not_applicable_count += 1
 
-        # ── 7. Pass 2: deduplicate and renumber safety goals ──────────────────
+        # ── 8. Pass 2: deduplicate safety goals ───────────────────────────────
         applicable_count = len(generated_items) - not_applicable_count
         if applicable_count > 0:
             try:
@@ -650,8 +678,14 @@ class RiskAssessmentService:
             except Exception as exc:
                 logger.error(f"Safety goal deduplication failed (non-fatal): {exc}")
 
-        # ── 8. Return final state ─────────────────────────────────────────────
+        # ── 9. Return final state ─────────────────────────────────────────────
         all_assessments = await self.repo.get_by_study(hara_study_id)
+
+        print(
+            f"🔍 Done — generated={len(generated_items)}, "
+            f"not_applicable={not_applicable_count}, skipped={skipped}, "
+            f"failed={failed_count}, missing_exposure={missing_exposure}"
+        )
 
         return GenerateAllResponse(
             generated=len(generated_items),
@@ -672,20 +706,14 @@ class RiskAssessmentService:
     ) -> RiskAssessmentResponse:
         existing = await self.repo.get_by_id(assessment_id)
         if not existing:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Risk assessment not found",
-            )
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Risk assessment not found")
 
         changes = {
             k: v for k, v in data.model_dump().items()
             if k in data.model_fields_set
         }
 
-        if (
-            "safety_goal" in changes
-            and not changes.get("safety_goal_id")
-        ):
+        if "safety_goal" in changes and not changes.get("safety_goal_id"):
             next_seq = await self.repo.get_next_safety_goal_sequence(existing.hara_study_id)
             changes["safety_goal_id"] = f"SG-{next_seq:03d}"
 
@@ -695,8 +723,5 @@ class RiskAssessmentService:
 
     async def delete(self, assessment_id: str) -> dict:
         if not await self.repo.delete(assessment_id):
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Risk assessment not found",
-            )
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Risk assessment not found")
         return {"message": "Risk assessment deleted successfully"}

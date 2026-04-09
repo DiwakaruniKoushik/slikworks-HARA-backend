@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from bson import ObjectId
-from typing import List, Literal
+from typing import List, Literal, Optional
 from pydantic import BaseModel, Field, ConfigDict
 import json
 import logging
@@ -12,9 +12,9 @@ from app.config import settings
 
 from app.deps import get_db
 from app.models.hara_mappings import (
-    HaraMappingCreate, 
-    HaraMappingResponse, 
-    HaraMappingsBulkResponse, 
+    HaraMappingCreate,
+    HaraMappingResponse,
+    HaraMappingsBulkResponse,
 )
 from app.repos.hara_mapping_repo import HaraMappingRepository
 from app.utils.webhook_helper import trigger_hara_update_webhook
@@ -24,48 +24,85 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
-
 # =============================================================================
 # HELPERS
 # =============================================================================
 
 async def _get_user_email(user_id: str, db: AsyncIOMotorDatabase) -> str:
-    try: 
+    try:
         user = await db.users.find_one({"_id": ObjectId(user_id)})
         if user and "email" in user:
             return user["email"]
     except Exception:
         pass
-    return user_id  # fallback to user_id if email not found
+    return user_id
+
 
 def _to_response(doc) -> HaraMappingResponse:
     return HaraMappingResponse(
-    id=str(doc.id),
-    project_id=doc.project_id,
-    hara_study_id=doc.hara_study_id,
-    hazard_id=doc.hazard_id,
-    operating_scenario_ids=doc.operating_scenario_ids,
-    updated_by=doc.updated_by,
-    created_at=doc.created_at,
-    updated_at=doc.updated_at,
+        id=str(doc.id),
+        project_id=doc.project_id,
+        hara_study_id=doc.hara_study_id,
+        hazard_id=doc.hazard_id,
+        operating_scenario_ids=doc.operating_scenario_ids,
+        updated_by=doc.updated_by,
+        created_at=doc.created_at,
+        updated_at=doc.updated_at,
     )
-    
+
+
 async def _webhook(project_id: str, user_email: str, hara_study_id: str, metadata: dict):
     await trigger_hara_update_webhook(
         project_id=project_id,
         user_email=user_email,
         update_type="mapping",
         hara_id=hara_study_id,
-        metadata=metadata
+        metadata=metadata,
     )
-    
-    
+
+
+def _extract_json_object(raw: str) -> dict:
+    """
+    Robustly extract a JSON object from an AI response.
+    Finds the first { and last } — handles fences, preamble, truncation.
+    """
+    text = raw.strip()
+    if text.startswith("```"):
+        parts = text.split("```")
+        if len(parts) >= 2:
+            inner = parts[1]
+            if inner.startswith("json"):
+                inner = inner[4:]
+            text = inner.strip()
+    start = text.find("{")
+    end   = text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        raise ValueError(f"No JSON object found in response: {text[:200]}")
+    return json.loads(text[start: end + 1])
+
+
+def _extract_json_array(raw: str) -> list:
+    """
+    Robustly extract a JSON array from an AI response.
+    Finds the first [ and last ] — handles fences, preamble, truncation.
+    """
+    text = raw.strip()
+    if text.startswith("```"):
+        parts = text.split("```")
+        if len(parts) >= 2:
+            inner = parts[1]
+            if inner.startswith("json"):
+                inner = inner[4:]
+            text = inner.strip()
+    start = text.find("[")
+    end   = text.rfind("]")
+    if start == -1 or end == -1 or end <= start:
+        raise ValueError(f"No JSON array found in response: {text[:200]}")
+    return json.loads(text[start: end + 1])
+
+
 # =============================================================================
 # GET ALL MAPPINGS FOR A STUDY
-# GET /api/v1/hara/{hara_study_id}/mappings
-#
-# Returns all mappings for a study. Frontend uses this to initialise
-# the mapping tab — one call loads the full state.
 # =============================================================================
 
 @router.get(
@@ -83,81 +120,177 @@ async def get_mappings(
         hara_study_id=hara_study_id,
         mappings=[_to_response(m) for m in mappings],
     )
-    
+
+
 # =============================================================================
 # AI MAPPING RECOMMENDATION MODELS
 # =============================================================================
 
 class AIMappingRecommendRequest(BaseModel):
-    project_id: str = Field(..., alias="projectId")
-    hazard_id: str = Field(..., alias="hazardId")
+    project_id:   str = Field(..., alias="projectId")
+    hazard_id:    str = Field(..., alias="hazardId")
     requested_by: str = Field(..., alias="requestedBy")
     model_config = ConfigDict(populate_by_name=True)
-    
+
+
 class ScenarioRecommendation(BaseModel):
-    scenario_id: str 
+    scenario_id: str
     recommended: bool
-    confidence: Literal["high", "medium", "low"]
-    rationale: str
-    
+    confidence:  Literal["high", "medium", "low"]
+    rationale:   str
+
+
 class AIMappingRecommendResponse(BaseModel):
-    hara_study_id: str
-    hazard_id: str
+    hara_study_id:   str
+    hazard_id:       str
     recommendations: List[ScenarioRecommendation]
-    
+
+
 class AIBulkMappingRecommendRequest(BaseModel):
     project_id:   str = Field(..., alias="projectId")
     requested_by: str = Field(..., alias="requestedBy")
     model_config = ConfigDict(populate_by_name=True)
 
+
 class HazardRecommendations(BaseModel):
     hazard_id:       str
     recommendations: List[ScenarioRecommendation]
 
+
 class AIBulkMappingRecommendResponse(BaseModel):
     hara_study_id: str
     hazards:       List[HazardRecommendations]
-    
+
+
 # =============================================================================
-# PROMPT FOR MAPPING RECOMMENDATION
+# PROMPTS
 # =============================================================================
 
-_BULK_MAPPING_SYSTEM_PROMPT = """You are an expert ISO 26262 functional safety engineer.
-Your task is to determine which operating scenarios are relevant to each hazard in a HARA study.
+# ── Single-hazard prompt (used by /ai-recommend only) ────────────────────────
+
+_MAPPING_SYSTEM_PROMPT = """You are an expert ISO 26262 functional safety engineer.
+Your task is to determine which operating scenarios are relevant to a given hazard.
+
+Return ONLY a valid JSON array — no markdown, no explanation, no preamble:
+[
+  {
+    "scenario_id": "<exact id string provided>",
+    "recommended": <true|false>,
+    "confidence": "<high|medium|low>",
+    "rationale": "<one sentence: why this scenario is or is not relevant>"
+  }
+]
+
+Guidance:
+- recommended=true  → hazard could plausibly manifest and create risk in this scenario
+- high confidence   → clear physical or causal link
+- medium confidence → plausible but conditional relationship
+- low confidence    → edge case; still recommended if non-trivial risk exists
+- Every scenario in the input must appear exactly once in your output"""
+
+
+def _build_mapping_prompt(
+    hazard_id:          str,
+    hazard_name:        str,
+    hazard_description: str,
+    scenarios:          list[dict],
+    vehicle_info:       dict,
+    automation_type:    str,
+    assumptions:        list[dict],
+) -> str:
+    lines = [
+        f"Hazard: {hazard_id} — {hazard_name}",
+        f"Description: {hazard_description or 'Not provided'}",
+    ]
+    if vehicle_info:
+        lines.append("\nVehicle Information:")
+        vt = vehicle_info.get("vehicle_type")
+        ms = vehicle_info.get("max_speed")
+        ma = vehicle_info.get("max_acceleration")
+        md = vehicle_info.get("max_deceleration")
+        sc = vehicle_info.get("steering_capability") or {}
+        if vt: lines.append(f"  Vehicle Type: {vt}")
+        if ms is not None: lines.append(f"  Max Speed: {ms} km/h")
+        if ma is not None: lines.append(f"  Max Acceleration: {ma} m/s²")
+        if md is not None: lines.append(f"  Max Deceleration: {md} m/s²")
+        if sc.get("steering_angle_deg") is not None:
+            lines.append(f"  Max Steering Angle: {sc['steering_angle_deg']}°")
+        if sc.get("velocity_ms") is not None:
+            lines.append(f"  Steering Reference Velocity: {sc['velocity_ms']} m/s")
+    if automation_type:
+        lines.append(f"\nAutomation Type: {automation_type}")
+    if assumptions:
+        lines.append("\nSafety Assumptions:")
+        for a in assumptions:
+            lines.append(f"  [{a.get('assumption_id', '?')}] {a.get('description', '')}")
+    lines.append(f"\nOperating Scenarios ({len(scenarios)} total):")
+    for s in scenarios:
+        lines.append(
+            f'  ID: {s["id"]} | Type: {s.get("type", "—")} | '
+            f'Exposure: {s.get("exposure", "—")} | '
+            f'Scenario: {s.get("description", "")}'
+        )
+    lines.append("\nAssess which scenarios are relevant to this hazard.")
+    return "\n".join(lines)
+
+
+# ── Diff prompt (used by /ai-recommend-all — Option B) ───────────────────────
+
+_DIFF_MAPPING_SYSTEM_PROMPT = """You are an expert ISO 26262 functional safety engineer.
+
+You are given a hazard and a list of operating scenarios. Some scenarios are ALREADY MAPPED
+to this hazard (shown below). Your task is to recommend only the changes:
+- Scenarios to ADD (not yet mapped, but should be)
+- Scenarios to REMOVE (currently mapped, but should not be)
+
+Do NOT mention scenarios you want to keep — they are implicitly preserved.
 
 Return ONLY a valid JSON object — no markdown, no explanation, no preamble:
 {
-  "<hazard_mongo_id>": [
+  "add": [
     {
-      "scenario_id": "<exact scenario id string>",
-      "recommended": <true|false>,
+      "scenario_id": "<exact id string>",
       "confidence": "<high|medium|low>",
-      "rationale": "<one sentence: why this scenario is or is not relevant to the hazard>"
+      "rationale": "<one sentence: why this scenario is relevant to the hazard>"
+    }
+  ],
+  "remove": [
+    {
+      "scenario_id": "<exact id string>",
+      "rationale": "<one sentence: why this scenario should be removed>"
     }
   ]
 }
 
-Guidance:
-- The top-level keys must be exactly the hazard IDs provided
-- recommended=true  → hazard could plausibly occur and create risk in this scenario
-- high confidence   → clear physical or causal link between hazard and scenario
+Rules:
+- Only include scenario IDs from the provided list
+- "add" contains scenarios not currently mapped that the hazard should cover
+- "remove" contains currently-mapped scenarios where the link is incorrect or unnecessary
+- If no additions are needed, "add" must be an empty array []
+- If no removals are needed, "remove" must be an empty array []
+- high confidence   → clear physical or causal link
 - medium confidence → plausible but conditional relationship
-- low confidence    → edge case or weak relationship; still recommended if non-trivial risk exists
-- Consider vehicle type, automation level, and all vehicle parameters when assessing relevance
-- Consider safety assumptions as constraints
-- Every scenario must appear exactly once per hazard"""
+- low confidence    → edge case or weak link worth flagging
+- Consider vehicle type, automation level, speed parameters and safety assumptions"""
 
-def _build_bulk_mapping_prompt(
-    hazards:        list[dict],
-    scenarios:      list[dict],
-    vehicle_info:   dict,
-    automation_type: str,
-    assumptions:    list[dict],
+
+def _build_diff_mapping_prompt(
+    hazard_id:            str,
+    hazard_name:          str,
+    hazard_description:   str,
+    scenarios:            list[dict],
+    currently_mapped_ids: set[str],
+    vehicle_info:         dict,
+    automation_type:      str,
+    assumptions:          list[dict],
 ) -> str:
-    lines: list[str] = []
+    lines = [
+        f"Hazard: {hazard_id} — {hazard_name}",
+        f"Description: {hazard_description or 'Not provided'}",
+    ]
 
     if vehicle_info:
-        lines.append("Vehicle Information:")
+        lines.append("\nVehicle Information:")
         vt = vehicle_info.get("vehicle_type")
         ms = vehicle_info.get("max_speed")
         ma = vehicle_info.get("max_acceleration")
@@ -176,164 +309,91 @@ def _build_bulk_mapping_prompt(
         lines.append(f"\nAutomation Type: {automation_type}")
 
     if assumptions:
-        lines.append("\nSafety Assumptions:")
+        lines.append("\nSafety Assumptions (treat as hard constraints):")
         for a in assumptions:
             lines.append(f"  [{a.get('assumption_id', '?')}] {a.get('description', '')}")
 
-    lines.append(f"\nHazards ({len(hazards)} total):")
-    for h in hazards:
-        lines.append(
-            f'  ID: {h["id"]} | HazardID: {h.get("hazard_id", "")} | '
-            f'Name: {h.get("name", "")} | '
-            f'Description: {h.get("description", "") or "Not provided"}'
-        )
+    # Show currently mapped scenarios explicitly
+    mapped_scenarios   = [s for s in scenarios if s["id"] in currently_mapped_ids]
+    unmapped_scenarios = [s for s in scenarios if s["id"] not in currently_mapped_ids]
 
-    lines.append(f"\nOperating Scenarios ({len(scenarios)} total):")
-    for s in scenarios:
-        lines.append(
-            f'  ID: {s["id"]} | Type: {s.get("type", "—")} | '
-            f'Exposure: {s.get("exposure", "—")} | '
-            f'Scenario: {s.get("description", "")}'
-        )
+    if mapped_scenarios:
+        lines.append(f"\nCurrently Mapped Scenarios ({len(mapped_scenarios)} — already linked to this hazard):")
+        for s in mapped_scenarios:
+            lines.append(
+                f'  [MAPPED] ID: {s["id"]} | Type: {s.get("type", "—")} | '
+                f'Exposure: {s.get("exposure", "—")} | '
+                f'Scenario: {s.get("description", "")}'
+            )
+    else:
+        lines.append("\nCurrently Mapped Scenarios: None — this hazard has no existing mapping.")
 
-    lines.append("\nFor each hazard ID, assess which scenarios are relevant.")
-    return "\n".join(lines)
+    if unmapped_scenarios:
+        lines.append(f"\nUnmapped Scenarios ({len(unmapped_scenarios)} — not yet linked):")
+        for s in unmapped_scenarios:
+            lines.append(
+                f'  ID: {s["id"]} | Type: {s.get("type", "—")} | '
+                f'Exposure: {s.get("exposure", "—")} | '
+                f'Scenario: {s.get("description", "")}'
+            )
 
-_MAPPING_SYSTEM_PROMPT = """You are an expert ISO 26262 functional safety engineer.
-Your task is to determine which operating scenarios are relevant to a given hazard —
-i.e., scenarios where the hazard could realistically manifest and create a hazardous event.
-
-Return ONLY a valid JSON array — no markdown, no explanation, no preamble:
-[
-  {
-    "scenario_id": "<exact id string provided>",
-    "recommended": <true|false>,
-    "confidence": "<high|medium|low>",
-    "rationale": "<one sentence: why this scenario is or is not relevant to the hazard>"
-  }
-]
-
-Guidance:
-- recommended=true  → hazard could plausibly occur and create risk in this scenario
-- high confidence   → clear physical or causal link between hazard and scenario
-- medium confidence → plausible but conditional relationship
-- low confidence    → edge case or weak relationship; still recommended if non-trivial risk exists
-- Consider vehicle type, automation level, and all vehicle parameters when assessing relevance
-- Consider safety assumptions as constraints - an assumption could eliminate an obvious operating scenario for a hazard or include an operating scenario for a hazard
-- Every scenario in the input must appear exactly once in your output"""
-
-def _build_mapping_prompt(
-    hazard_id: str,
-    hazard_name: str,
-    hazard_description: str,
-    scenarios: list[dict],
-    vehicle_info: dict,
-    automation_type: str,
-    assumptions: list[dict],
-) -> str:
-    lines: list[str] = [
-        f"Hazard: {hazard_id} — {hazard_name}",
-        f"Description: {hazard_description or 'Not provided'}",
-    ]
-    
-    if vehicle_info:
-        lines.append("\nVehicle Information:")
-        vt = vehicle_info.get("vehicle_type")
-        ms = vehicle_info.get("max_speed")
-        ma = vehicle_info.get("max_acceleration")
-        md = vehicle_info.get("max_deceleration")
-        sc = vehicle_info.get("steering_capability") or {}
-
-        if vt:
-            lines.append(f"  Vehicle Type: {vt}")
-        if ms is not None:
-            lines.append(f"  Max Speed: {ms} km/h")
-        if ma is not None:
-            lines.append(f"  Max Acceleration: {ma} m/s²")
-        if md is not None:
-            lines.append(f"  Max Deceleration: {md} m/s²")
-        if sc.get("steering_angle_deg") is not None:
-            lines.append(f"  Max Steering Angle: {sc['steering_angle_deg']}°")
-        if sc.get("velocity_ms") is not None:
-            lines.append(f"  Steering Reference Velocity: {sc['velocity_ms']} m/s")
-
-    if automation_type:
-        lines.append(f"\nAutomation Type: {automation_type}")
-
-    if assumptions:
-        lines.append("\nSafety Assumptions:")
-        for a in assumptions:
-            lines.append(f"  [{a.get('assumption_id', '?')}] {a.get('description', '')}")
-
-    lines.append(f"\nOperating Scenarios ({len(scenarios)} total):")
-    for s in scenarios:
-        lines.append(
-            f'  ID: {s["id"]} | Type: {s.get("type", "—")} | '
-            f'Exposure: {s.get("exposure", "—")} | '
-            f'Scenario: {s.get("description", "")}'
-        )
-
-    lines.append("\nAssess which scenarios are relevant to this hazard.")
+    lines.append(
+        "\nReturn only the scenarios to ADD or REMOVE. "
+        "Keep everything else unchanged. If no changes are needed, return empty arrays."
+    )
     return "\n".join(lines)
 
 
-
+# =============================================================================
+# SINGLE HAZARD RECOMMENDATION ENDPOINT
+# =============================================================================
 
 @router.post(
     "/{hara_study_id}/mappings/ai-recommend",
     response_model=AIMappingRecommendResponse,
-    summary="AI-recommend OS mapping for a hazard",
+    summary="AI-recommend OS mapping for a single hazard",
 )
 async def ai_recommend_mapping(
     hara_study_id: str,
     data: AIMappingRecommendRequest,
-    db: AsyncIOMotorDatabase = Depends(get_db)
+    db: AsyncIOMotorDatabase = Depends(get_db),
 ):
     if not settings.ANTHROPIC_API_KEY:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="ANTHROPIC_API_KEY is not configured." 
+            detail="ANTHROPIC_API_KEY is not configured.",
         )
-        
-    #--------Load Hazards-------------------------------------
-    from bson import ObjectId as _ObjId
+
     hazard_doc = None
     try:
-        hazard_doc = await db["hara_hazards"].find_one({"_id": _ObjId(data.hazard_id)})
+        hazard_doc = await db["hara_hazards"].find_one({"_id": ObjectId(data.hazard_id)})
     except Exception:
         pass
     if not hazard_doc:
-        hazard_doc = await db["hara_hazard"].find_one({
-            "hara_study_id": hara_study_id,
-            "hazard_id": data.hazard_id,
+        hazard_doc = await db["hara_hazards"].find_one({
+            "hara_study_id": hara_study_id, "hazard_id": data.hazard_id,
         })
-        
     if not hazard_doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Hazard not found")
 
-    #--------Load all Operating Scenarios---------------------
-    scenario_docs = await db["hara_operating_scenarios"].find({
-        "hara_study_id": hara_study_id    
-        }).to_list(length=None)
-    
+    scenario_docs = await db["hara_operating_scenarios"].find(
+        {"hara_study_id": hara_study_id}
+    ).to_list(length=None)
     if not scenario_docs:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="No operating scenarios found for this study",
         )
-        
+
     scenarios = [
         {
-            "id": str(s["_id"]),
-            "type": s.get("type", ""),
-            "description": s.get("description","") or s.get("scenario",""),
-            "exposure": s.get("exposure",""),
+            "id":          str(s["_id"]),
+            "type":        s.get("type", ""),
+            "description": s.get("description", "") or s.get("scenario", ""),
+            "exposure":    s.get("exposure", ""),
         }
         for s in scenario_docs
     ]
-    
-    
-    #-------Load vehicle information + assumptions-------------
 
     vehicle_info_doc = await db["hara_vehicle_info"].find_one({"hara_study_id": hara_study_id})
     vehicle_info     = vehicle_info_doc or {}
@@ -343,83 +403,74 @@ async def ai_recommend_mapping(
         {"hara_study_id": hara_study_id}
     ).to_list(length=None)
     assumptions = [
-        {
-            "assumption_id": a.get("assumption_id", str(a["_id"])),
-            "description":   a.get("description", ""),
-        }
+        {"assumption_id": a.get("assumption_id", str(a["_id"])), "description": a.get("description", "")}
         for a in assumption_docs
     ]
-    
-    
-    #---------Call Claude---------------------------------------
-    
+
     client = AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
     prompt = _build_mapping_prompt(
-        hazard_id = hazard_doc.get("hazard_id") or str(hazard_doc["_id"]),
-        hazard_name = hazard_doc.get("name",""),
+        hazard_id          = hazard_doc.get("hazard_id") or str(hazard_doc["_id"]),
+        hazard_name        = hazard_doc.get("name", ""),
         hazard_description = hazard_doc.get("description", ""),
-        scenarios=scenarios,
-        vehicle_info=vehicle_info,
-        automation_type=automation_type,
-        assumptions=assumptions
+        scenarios          = scenarios,
+        vehicle_info       = vehicle_info,
+        automation_type    = automation_type,
+        assumptions        = assumptions,
     )
-    
-    try:
-        message = await client.messages.create(
-            model      = "claude-sonnet-4-20250514",
-            max_tokens = 2048,
-            temperature = 0,
-            system     = _MAPPING_SYSTEM_PROMPT,
-            messages   = [{"role": "user", "content": prompt}],
-        )
-    except Exception as exc:
-        logger.error(f"Anthropic call failed for ai-recommend mapping: {exc}")
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"AI service error: {str(exc)}",
-        )
-        
-    raw = message.content[0].text.strip()
-    if raw.startswith("```"):
-        raw = raw.split("```")[1]
-        if raw.startswith("json"):
-            raw = raw[4:]
-        raw = raw.strip()
 
     try:
-        ai_data = json.loads(raw)
-    except json.JSONDecodeError:
-        logger.error(f"Failed to parse AI mapping response: {raw[:300]}")
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="AI returned malformed JSON",
+        message = await client.messages.create(
+            model="claude-sonnet-4-20250514", max_tokens=4096, temperature=0,
+            system=_MAPPING_SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": prompt}],
         )
-        
+    except Exception as exc:
+        logger.error(f"Anthropic call failed: {exc}")
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"AI service error: {exc}")
+
+    try:
+        ai_data = _extract_json_array(message.content[0].text)
+    except (ValueError, json.JSONDecodeError) as exc:
+        logger.error(f"Failed to parse AI mapping response: {exc}")
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="AI returned malformed JSON")
+
     valid_ids = {s["id"] for s in scenarios}
-    recommendations = []
-    for item in ai_data:
-        sid = item.get("scenario_id", "")
-        if sid not in valid_ids:
-            continue
-        recommendations.append(ScenarioRecommendation(
-            scenario_id = sid,
+    recommendations = [
+        ScenarioRecommendation(
+            scenario_id = item.get("scenario_id", ""),
             recommended = bool(item.get("recommended") or item.get("recommend", False)),
             confidence  = item.get("confidence", "low"),
             rationale   = item.get("rationale", ""),
-        ))
+        )
+        for item in ai_data
+        if item.get("scenario_id", "") in valid_ids
+    ]
 
     return AIMappingRecommendResponse(
-        hara_study_id   = hara_study_id,
-        hazard_id       = data.hazard_id,
-        recommendations = recommendations,
+        hara_study_id=hara_study_id, hazard_id=data.hazard_id, recommendations=recommendations,
     )
-    
-import asyncio
+
+
+# =============================================================================
+# BULK RECOMMENDATION ENDPOINT — Option B diff pipeline
+#
+# Pipeline:
+# 1. Load all hazards, scenarios, vehicle info, assumptions, existing mappings
+#    in one DB call each.
+# 2. For each hazard, run ONE Claude call SEQUENTIALLY (no parallel — eliminates
+#    rate limit collisions entirely).
+# 3. Claude receives the hazard, all scenarios (mapped/unmapped flagged), and
+#    returns ONLY a diff: {add: [...], remove: [...]}
+# 4. Response is tiny (~10–20 items vs 100) — fits in max_tokens=4096 easily.
+# 5. Convert diff to the existing recommendations list format (recommended: true
+#    for adds, recommended: false for removes) so the frontend AIReviewModal
+#    requires zero changes.
+# =============================================================================
 
 @router.post(
     "/{hara_study_id}/mappings/ai-recommend-all",
     response_model=AIBulkMappingRecommendResponse,
-    summary="AI-recommended OS mappings for all hazards in one call",
+    summary="AI-recommend OS mapping changes for all hazards (diff-aware)",
 )
 async def ai_recommend_all_mappings(
     hara_study_id: str,
@@ -461,96 +512,140 @@ async def ai_recommend_all_mappings(
         }
         for h in hazard_docs
     ]
+
     scenarios = [
         {
             "id":          str(s["_id"]),
             "type":        s.get("type", ""),
-            "description": s.get("description", "") or s.get("scenario", ""),
+            # Use scenario field first (matches Excel import), fall back to description
+            "description": s.get("scenario", "") or s.get("description", ""),
             "exposure":    s.get("exposure", ""),
         }
         for s in scenario_docs
     ]
+
+    valid_scenario_ids = {s["id"] for s in scenarios}
 
     # ── 3. Load vehicle info + assumptions ────────────────────────────────────
     vehicle_info_doc = await db["hara_vehicle_info"].find_one({"hara_study_id": hara_study_id})
     vehicle_info     = vehicle_info_doc or {}
     automation_type  = vehicle_info.get("automation_type", "")
 
-    assumption_docs = await db["hara_assumptions"].find(
-        {"hara_study_id": hara_study_id}
-    ).to_list(length=None)
+    # Assumptions are embedded in vehicle_info document
+    raw_assumptions = vehicle_info.get("assumptions") or []
     assumptions = [
         {
-            "assumption_id": a.get("assumption_id", str(a["_id"])),
+            "assumption_id": a.get("assumption_id", str(a.get("_id", "?"))),
             "description":   a.get("description", ""),
         }
-        for a in assumption_docs
+        for a in raw_assumptions
+        if isinstance(a, dict) and a.get("description", "").strip()
     ]
 
-    # ── 4. One Claude call per hazard, all parallel ───────────────────────────
-    client = AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
-    valid_scenario_ids = {s["id"] for s in scenarios}
+    # ── 4. Load all existing mappings upfront — one DB call ───────────────────
+    # keyed by mongo hazard _id (string) → set of OS IDs
+    mapping_docs = await db["hara_mappings"].find(
+        {"hara_study_id": hara_study_id}
+    ).to_list(length=None)
+    existing_map: dict[str, set[str]] = {}
+    for m in mapping_docs:
+        hid = m.get("hazard_id", "")
+        existing_map[hid] = set(m.get("operating_scenario_ids", []))
 
-    async def _recommend_one(hazard: dict) -> HazardRecommendations:
-        prompt = _build_mapping_prompt(
-            hazard_id          = hazard["hazard_id"],
-            hazard_name        = hazard["name"],
-            hazard_description = hazard["description"],
-            scenarios          = scenarios,
-            vehicle_info       = vehicle_info,
-            automation_type    = automation_type,
-            assumptions        = assumptions,
+    # ── 5. Sequential Claude calls — one per hazard ───────────────────────────
+    # Sequential = zero chance of rate limit collision.
+    # With 10 hazards: 10 × ~3s = ~30s. Acceptable.
+    client  = AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
+    results: list[HazardRecommendations] = []
+
+    for hazard in hazards:
+        hid              = hazard["id"]
+        currently_mapped = existing_map.get(hid, set())
+
+        prompt = _build_diff_mapping_prompt(
+            hazard_id            = hazard["hazard_id"],
+            hazard_name          = hazard["name"],
+            hazard_description   = hazard["description"],
+            scenarios            = scenarios,
+            currently_mapped_ids = currently_mapped,
+            vehicle_info         = vehicle_info,
+            automation_type      = automation_type,
+            assumptions          = assumptions,
         )
+
         try:
             message = await client.messages.create(
                 model       = "claude-sonnet-4-20250514",
-                max_tokens  = 2048,
+                max_tokens  = 4096,
                 temperature = 0,
-                system      = _MAPPING_SYSTEM_PROMPT,
+                system      = _DIFF_MAPPING_SYSTEM_PROMPT,
                 messages    = [{"role": "user", "content": prompt}],
             )
         except Exception as exc:
-            logger.error(f"Anthropic call failed for hazard {hazard['id']}: {exc}")
-            return HazardRecommendations(hazard_id=hazard["id"], recommendations=[])
+            logger.error(f"Anthropic call failed for hazard {hid}: {exc}")
+            # Graceful degradation — return empty diff for this hazard
+            results.append(HazardRecommendations(hazard_id=hid, recommendations=[]))
+            continue
 
-        raw = message.content[0].text.strip()
-        if raw.startswith("```"):
-            raw = raw.split("```")[1]
-            if raw.startswith("json"):
-                raw = raw[4:]
-            raw = raw.strip()
+        raw = message.content[0].text
 
         try:
-            ai_data = json.loads(raw)
-        except json.JSONDecodeError:
-            logger.error(f"Malformed JSON for hazard {hazard['id']}: {raw[:200]}")
-            return HazardRecommendations(hazard_id=hazard["id"], recommendations=[])
+            diff = _extract_json_object(raw)
+        except (ValueError, json.JSONDecodeError) as exc:
+            logger.error(f"Malformed JSON for hazard {hid}: {exc}\nRaw: {raw[:300]}")
+            results.append(HazardRecommendations(hazard_id=hid, recommendations=[]))
+            continue
 
-        recs = []
-        for item in ai_data:
+        # ── Convert diff → recommendations list ───────────────────────────────
+        # This preserves the existing frontend contract:
+        #   recommended=true  → add (scenario not currently mapped, Claude suggests linking)
+        #   recommended=false → remove (currently mapped, Claude suggests unlinking)
+        # The frontend AIReviewModal already handles both cases correctly.
+        recs: list[ScenarioRecommendation] = []
+
+        for item in diff.get("add", []):
             sid = item.get("scenario_id", "")
             if sid not in valid_scenario_ids:
                 continue
+            if sid in currently_mapped:
+                # Already mapped — skip (Claude hallucinated an add for an existing link)
+                continue
             recs.append(ScenarioRecommendation(
                 scenario_id = sid,
-                recommended = bool(item.get("recommended") or item.get("recommend", False)),
-                confidence  = item.get("confidence", "low"),
+                recommended = True,
+                confidence  = item.get("confidence", "medium"),
                 rationale   = item.get("rationale", ""),
             ))
-        return HazardRecommendations(hazard_id=hazard["id"], recommendations=recs)
 
-    results = await asyncio.gather(*[_recommend_one(h) for h in hazards])
+        for item in diff.get("remove", []):
+            sid = item.get("scenario_id", "")
+            if sid not in valid_scenario_ids:
+                continue
+            if sid not in currently_mapped:
+                # Not mapped — skip (nothing to remove)
+                continue
+            recs.append(ScenarioRecommendation(
+                scenario_id = sid,
+                recommended = False,
+                confidence  = item.get("confidence", "medium"),
+                rationale   = item.get("rationale", ""),
+            ))
+
+        results.append(HazardRecommendations(hazard_id=hid, recommendations=recs))
+        logger.info(
+            f"✅ Hazard {hazard['hazard_id']}: "
+            f"+{sum(1 for r in recs if r.recommended)} add, "
+            f"-{sum(1 for r in recs if not r.recommended)} remove"
+        )
 
     return AIBulkMappingRecommendResponse(
-        hara_study_id = hara_study_id,
-        hazards       = list(results),
+        hara_study_id=hara_study_id,
+        hazards=results,
     )
+
+
 # =============================================================================
 # UPSERT MAPPING FOR A HAZARD
-# POST /api/v1/hara/{hara_study_id}/mappings
-#
-# Creates or replaces the OS list for a given hazard.
-# Passing an empty operatingScenarioIds list effectively clears the mapping.
 # =============================================================================
 
 @router.post(
@@ -571,16 +666,13 @@ async def upsert_mapping(
 
     repo = HaraMappingRepository(db)
 
-    # ── Find removed OS IDs before upserting ──────────────────────────────────
-    existing = await repo.get_by_hazard(hara_study_id, data.hazard_id)
+    existing   = await repo.get_by_hazard(hara_study_id, data.hazard_id)
     old_os_ids = set(existing.operating_scenario_ids) if existing else set()
     new_os_ids = set(data.operating_scenario_ids)
     removed_os_ids = old_os_ids - new_os_ids
 
-    # ── Upsert the mapping ────────────────────────────────────────────────────
     result = await repo.upsert(data)
 
-    # ── Delete assessments for removed OS-hazard pairs ────────────────────────
     if removed_os_ids:
         await db["hara_risk_assessments"].delete_many({
             "hara_study_id": hara_study_id,
@@ -601,11 +693,10 @@ async def upsert_mapping(
     )
 
     return _to_response(result)
+
+
 # =============================================================================
 # DELETE MAPPING FOR A HAZARD
-# DELETE /api/v1/hara/{hara_study_id}/mappings/{hazard_id}
-#
-# Removes all OS links for the given hazard.
 # =============================================================================
 
 @router.delete("/{hara_study_id}/mappings/{hazard_id}")
@@ -616,9 +707,8 @@ async def delete_mapping(
     updated_by:    str = Query(default="system"),
     db:            AsyncIOMotorDatabase = Depends(get_db),
 ):
-    repo    = HaraMappingRepository(db)
+    repo = HaraMappingRepository(db)
 
-    # ── Delete all assessments for this hazard before removing mapping ────────
     await db["hara_risk_assessments"].delete_many({
         "hara_study_id": hara_study_id,
         "hazard_id":     hazard_id,
@@ -626,10 +716,7 @@ async def delete_mapping(
 
     deleted = await repo.delete_by_hazard(hara_study_id, hazard_id)
     if not deleted:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Mapping not found",
-        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping not found")
 
     user_email = await _get_user_email(updated_by, db)
     await _webhook(
@@ -639,22 +726,20 @@ async def delete_mapping(
         metadata={"changeType": "mapping_delete", "hazardId": hazard_id},
     )
 
-    return {"success": True, "message": "Mapping deleted"}    
-    
+    return {"success": True, "message": "Mapping deleted"}
+
+
 # =============================================================================
-# HAZARD LOCK MODELS 
+# HAZARD LOCK ENDPOINTS
 # =============================================================================
 
 class HazardLockRequest(BaseModel):
-    project_id: str = Field(..., alias="projectId")
-    user_id: str = Field(...,alias="userId")
-    session_id: str = Field(..., alias="sessionId")
-    action: Literal["acquire","release","heartbeat"] = Field(...,alias="action")
-    model_config = ConfigDict(populate_by_name = True)
+    project_id: str       = Field(..., alias="projectId")
+    user_id:    str       = Field(..., alias="userId")
+    session_id: str       = Field(..., alias="sessionId")
+    action:     Literal["acquire", "release", "heartbeat"] = Field(..., alias="action")
+    model_config = ConfigDict(populate_by_name=True)
 
-
-
-# POST REQUEST
 
 @router.post(
     "/{hara_study_id}/hazards/{hazard_id}/lock",
@@ -663,59 +748,36 @@ class HazardLockRequest(BaseModel):
 async def hazard_lock(
     hara_study_id: str,
     hazard_id:     str,
-    data:          HazardLockRequest
+    data:          HazardLockRequest,
 ):
-    if data.action in ("acquire","heartbeat"):
+    if data.action in ("acquire", "heartbeat"):
         success = hazard_lock_manager.acquire(
-            hara_id=hara_study_id,
-            hazard_id=hazard_id,
-            user_id=data.user_id,
-            session_id=data.session_id
+            hara_id=hara_study_id, hazard_id=hazard_id,
+            user_id=data.user_id, session_id=data.session_id,
         )
         if not success:
-            existing = hazard_lock_manager.get_lock(hara_study_id,hazard_id)
-            return {
-                "success": False,
-                "lockedBy": existing["userId"] if existing else None
-            }
-        
+            existing = hazard_lock_manager.get_lock(hara_study_id, hazard_id)
+            return {"success": False, "lockedBy": existing["userId"] if existing else None}
         await trigger_hara_update_webhook(
-            project_id=data.project_id,
-            user_email=data.user_id,
-            update_type="hazard_locked",
-            hara_id=hara_study_id,
-            metadata={
-                "hazardId": hazard_id,
-                "lockedBy": data.user_id,
-                "sessionId": data.session_id
-            },
+            project_id=data.project_id, user_email=data.user_id,
+            update_type="hazard_locked", hara_id=hara_study_id,
+            metadata={"hazardId": hazard_id, "lockedBy": data.user_id, "sessionId": data.session_id},
         )
-        
         return {"success": True}
 
-    # action == "release"
     released = hazard_lock_manager.release(
-        hara_id=hara_study_id,
-        hazard_id=hazard_id,
-        user_id=data.user_id,
+        hara_id=hara_study_id, hazard_id=hazard_id, user_id=data.user_id,
     )
-    
     if released:
         await trigger_hara_update_webhook(
-            project_id=data.project_id,
-            user_email=data.user_id,
-            update_type="hazard_unlocked",
-            hara_id=hara_study_id,
-            metadata={
-                "hazardId": hazard_id
-            },
+            project_id=data.project_id, user_email=data.user_id,
+            update_type="hazard_unlocked", hara_id=hara_study_id,
+            metadata={"hazardId": hazard_id},
         )
-        
     return {"success": released}
 
-@router.get("/{hara_study_id}/locks", 
-            summary= "Get all active hazard locks for a HARA study")
+
+@router.get("/{hara_study_id}/locks", summary="Get all active hazard locks for a HARA study")
 async def get_study_locks(hara_study_id: str):
     locks = hazard_lock_manager.get_all_locks_for_study(hara_id=hara_study_id)
     return {"locks": locks}
-
