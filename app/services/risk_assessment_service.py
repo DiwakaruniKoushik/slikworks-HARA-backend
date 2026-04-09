@@ -188,6 +188,8 @@ Safety Goal Rules:
 - If ASIL is A, B, C, or D: generate a safety goal that:
   * Begins with "Prevent", "Avoid", or "Ensure"
   * Addresses the ROOT hazardous behaviour at the highest abstraction level
+   * Do not include scenario-specific details such as speed, road type, location,
+    or operating conditions — the goal must apply across all scenarios for this hazard
   * Is solution-agnostic
   * Is a single, clear, concise sentence
 
@@ -269,7 +271,9 @@ Return ONLY a valid JSON array — no markdown, no explanation, no preamble:
 ]
 
 Merging rules:
-- Merge aggressively: if two goals address the same root hazardous behaviour, merge them.
+- Merge aggressively: if two goals address the same root hazardous behaviour, merge them
+  even if the wording or scenario context differs. The test is: would a single canonical
+  goal reasonably cover all members? If yes, merge.
 - Do NOT merge goals that address fundamentally different hazardous behaviours.
 - Every safety goal ID in the input must appear in exactly one group in the output.
 - A group with one member means that goal is unique — still include it.
