@@ -62,10 +62,6 @@ async def _webhook(project_id: str, user_email: str, hara_study_id: str, metadat
 
 
 def _extract_json_object(raw: str) -> dict:
-    """
-    Robustly extract a JSON object from an AI response.
-    Finds the first { and last } — handles fences, preamble, truncation.
-    """
     text = raw.strip()
     if text.startswith("```"):
         parts = text.split("```")
@@ -82,10 +78,6 @@ def _extract_json_object(raw: str) -> dict:
 
 
 def _extract_json_array(raw: str) -> list:
-    """
-    Robustly extract a JSON array from an AI response.
-    Finds the first [ and last ] — handles fences, preamble, truncation.
-    """
     text = raw.strip()
     if text.startswith("```"):
         parts = text.split("```")
@@ -166,8 +158,6 @@ class AIBulkMappingRecommendResponse(BaseModel):
 # PROMPTS
 # =============================================================================
 
-# ── Single-hazard prompt (used by /ai-recommend only) ────────────────────────
-
 _MAPPING_SYSTEM_PROMPT = """You are an expert ISO 26262 functional safety engineer.
 Your task is to determine which operating scenarios are relevant to a given hazard.
 
@@ -234,7 +224,10 @@ def _build_mapping_prompt(
     return "\n".join(lines)
 
 
-# ── Diff prompt (used by /ai-recommend-all — Option B) ───────────────────────
+# ── CHANGED #1: _DIFF_MAPPING_SYSTEM_PROMPT ───────────────────────────────────
+# Removed the "when a hazard has NO existing mappings" condition from the
+# COMPLETENESS RULES. The aggressive completeness requirement now applies
+# unconditionally — whether mappings exist or not.
 
 _DIFF_MAPPING_SYSTEM_PROMPT = """You are an expert ISO 26262 functional safety engineer.
 
@@ -271,7 +264,16 @@ Rules:
 - high confidence   → clear physical or causal link
 - medium confidence → plausible but conditional relationship
 - low confidence    → edge case or weak link worth flagging
-- Consider vehicle type, automation level, speed parameters and safety assumptions"""
+- Consider vehicle type, automation level, speed parameters and safety assumptions
+
+COMPLETENESS RULES — these are critical:
+- Your "add" list must always be comprehensive regardless of how many scenarios are already
+  mapped. Include every unmapped scenario where the hazard could plausibly manifest,
+  even at low or medium confidence. Do NOT be conservative.
+- When in doubt about whether a scenario is relevant, include it in "add" with low confidence.
+  It is always better to over-recommend than to under-recommend in a safety context.
+- The only scenarios that should be absent from "add" are those where the hazard physically
+  CANNOT occur (e.g. loss of braking when the vehicle is stationary and engine is off)."""
 
 
 def _build_diff_mapping_prompt(
@@ -313,7 +315,6 @@ def _build_diff_mapping_prompt(
         for a in assumptions:
             lines.append(f"  [{a.get('assumption_id', '?')}] {a.get('description', '')}")
 
-    # Show currently mapped scenarios explicitly
     mapped_scenarios   = [s for s in scenarios if s["id"] in currently_mapped_ids]
     unmapped_scenarios = [s for s in scenarios if s["id"] not in currently_mapped_ids]
 
@@ -337,9 +338,13 @@ def _build_diff_mapping_prompt(
                 f'Scenario: {s.get("description", "")}'
             )
 
+    # ── CHANGED #2: _build_diff_mapping_prompt tail ───────────────────────────
+    # Removed the conditional that used different closing instructions depending
+    # on whether currently_mapped_ids was empty or not. Now always uses the same
+    # aggressive instruction regardless of existing mapping state.
     lines.append(
-        "\nReturn only the scenarios to ADD or REMOVE. "
-        "Keep everything else unchanged. If no changes are needed, return empty arrays."
+        "\nReturn only the scenarios to ADD or REMOVE. Keep everything else unchanged. "
+        "If no changes are needed, return empty arrays."
     )
     return "\n".join(lines)
 
@@ -453,18 +458,6 @@ async def ai_recommend_mapping(
 
 # =============================================================================
 # BULK RECOMMENDATION ENDPOINT — Option B diff pipeline
-#
-# Pipeline:
-# 1. Load all hazards, scenarios, vehicle info, assumptions, existing mappings
-#    in one DB call each.
-# 2. For each hazard, run ONE Claude call SEQUENTIALLY (no parallel — eliminates
-#    rate limit collisions entirely).
-# 3. Claude receives the hazard, all scenarios (mapped/unmapped flagged), and
-#    returns ONLY a diff: {add: [...], remove: [...]}
-# 4. Response is tiny (~10–20 items vs 100) — fits in max_tokens=4096 easily.
-# 5. Convert diff to the existing recommendations list format (recommended: true
-#    for adds, recommended: false for removes) so the frontend AIReviewModal
-#    requires zero changes.
 # =============================================================================
 
 @router.post(
@@ -483,7 +476,6 @@ async def ai_recommend_all_mappings(
             detail="ANTHROPIC_API_KEY is not configured",
         )
 
-    # ── 1. Load all hazards ───────────────────────────────────────────────────
     hazard_docs = await db["hara_hazards"].find(
         {"hara_study_id": hara_study_id}
     ).to_list(length=None)
@@ -493,7 +485,6 @@ async def ai_recommend_all_mappings(
             detail="No hazards found for this study",
         )
 
-    # ── 2. Load all operating scenarios ───────────────────────────────────────
     scenario_docs = await db["hara_operating_scenarios"].find(
         {"hara_study_id": hara_study_id}
     ).to_list(length=None)
@@ -517,7 +508,6 @@ async def ai_recommend_all_mappings(
         {
             "id":          str(s["_id"]),
             "type":        s.get("type", ""),
-            # Use scenario field first (matches Excel import), fall back to description
             "description": s.get("scenario", "") or s.get("description", ""),
             "exposure":    s.get("exposure", ""),
         }
@@ -526,12 +516,10 @@ async def ai_recommend_all_mappings(
 
     valid_scenario_ids = {s["id"] for s in scenarios}
 
-    # ── 3. Load vehicle info + assumptions ────────────────────────────────────
     vehicle_info_doc = await db["hara_vehicle_info"].find_one({"hara_study_id": hara_study_id})
     vehicle_info     = vehicle_info_doc or {}
     automation_type  = vehicle_info.get("automation_type", "")
 
-    # Assumptions are embedded in vehicle_info document
     raw_assumptions = vehicle_info.get("assumptions") or []
     assumptions = [
         {
@@ -542,8 +530,6 @@ async def ai_recommend_all_mappings(
         if isinstance(a, dict) and a.get("description", "").strip()
     ]
 
-    # ── 4. Load all existing mappings upfront — one DB call ───────────────────
-    # keyed by mongo hazard _id (string) → set of OS IDs
     mapping_docs = await db["hara_mappings"].find(
         {"hara_study_id": hara_study_id}
     ).to_list(length=None)
@@ -552,9 +538,6 @@ async def ai_recommend_all_mappings(
         hid = m.get("hazard_id", "")
         existing_map[hid] = set(m.get("operating_scenario_ids", []))
 
-    # ── 5. Sequential Claude calls — one per hazard ───────────────────────────
-    # Sequential = zero chance of rate limit collision.
-    # With 10 hazards: 10 × ~3s = ~30s. Acceptable.
     client  = AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
     results: list[HazardRecommendations] = []
 
@@ -583,7 +566,6 @@ async def ai_recommend_all_mappings(
             )
         except Exception as exc:
             logger.error(f"Anthropic call failed for hazard {hid}: {exc}")
-            # Graceful degradation — return empty diff for this hazard
             results.append(HazardRecommendations(hazard_id=hid, recommendations=[]))
             continue
 
@@ -596,11 +578,6 @@ async def ai_recommend_all_mappings(
             results.append(HazardRecommendations(hazard_id=hid, recommendations=[]))
             continue
 
-        # ── Convert diff → recommendations list ───────────────────────────────
-        # This preserves the existing frontend contract:
-        #   recommended=true  → add (scenario not currently mapped, Claude suggests linking)
-        #   recommended=false → remove (currently mapped, Claude suggests unlinking)
-        # The frontend AIReviewModal already handles both cases correctly.
         recs: list[ScenarioRecommendation] = []
 
         for item in diff.get("add", []):
@@ -608,7 +585,6 @@ async def ai_recommend_all_mappings(
             if sid not in valid_scenario_ids:
                 continue
             if sid in currently_mapped:
-                # Already mapped — skip (Claude hallucinated an add for an existing link)
                 continue
             recs.append(ScenarioRecommendation(
                 scenario_id = sid,
@@ -622,7 +598,6 @@ async def ai_recommend_all_mappings(
             if sid not in valid_scenario_ids:
                 continue
             if sid not in currently_mapped:
-                # Not mapped — skip (nothing to remove)
                 continue
             recs.append(ScenarioRecommendation(
                 scenario_id = sid,
