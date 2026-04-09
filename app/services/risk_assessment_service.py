@@ -376,10 +376,14 @@ class RiskAssessmentService:
 
         try:
             message = await client.messages.create(
-                model="claude-sonnet-4-20250514", max_tokens=2048, temperature=0,
-                system=_DEDUP_SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": prompt}],
-            )
+            model="claude-sonnet-4-20250514", max_tokens=2048, temperature=0,
+            system=[{
+                "type": "text",
+                "text": _DEDUP_SYSTEM_PROMPT,
+                "cache_control": {"type": "ephemeral"},
+            }],
+    messages=[{"role": "user", "content": prompt}],
+)
         except Exception as exc:
             logger.error(f"Dedup AI call failed: {exc}")
             return
@@ -455,10 +459,14 @@ class RiskAssessmentService:
         )
 
         message = await client.messages.create(
-            model="claude-sonnet-4-20250514", max_tokens=1024,
-            system=_SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": prompt}],
-        )
+        model="claude-sonnet-4-20250514", max_tokens=1024,
+        system=[{
+            "type": "text",
+            "text": _SYSTEM_PROMPT,
+            "cache_control": {"type": "ephemeral"},
+        }],
+    messages=[{"role": "user", "content": prompt}],
+)
 
         raw = message.content[0].text.strip()
 

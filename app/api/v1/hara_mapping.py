@@ -567,12 +567,16 @@ async def ai_recommend_all_mappings(
 
         try:
             message = await client.messages.create(
-                model       = "claude-sonnet-4-20250514",
-                max_tokens  = 8192,
-                temperature = 0,
-                system      = _DIFF_MAPPING_SYSTEM_PROMPT,
-                messages    = [{"role": "user", "content": prompt}],
-            )
+            model       = "claude-sonnet-4-20250514",
+            max_tokens  = 8192,
+            temperature = 0,
+            system=[{
+                "type": "text",
+                "text": _DIFF_MAPPING_SYSTEM_PROMPT,
+                "cache_control": {"type": "ephemeral"},
+            }],
+            messages    = [{"role": "user", "content": prompt}],
+        )
         except Exception as exc:
             logger.error(f"Anthropic call failed for hazard {hid}: {exc}")
             results.append(HazardRecommendations(hazard_id=hid, recommendations=[]))
