@@ -210,6 +210,19 @@ async def update_scenario(
                        metadata={"changeType": "operating_scenario_edit", "scenarioId": scenario_id})
     return result
 
+@router.delete(
+    "/{hara_study_id}/operating-scenarios/seeded",
+    summary="Delete all seeded operating scenarios for a study",
+)
+async def delete_seeded_scenarios(
+    hara_study_id: str,
+    db:            AsyncIOMotorDatabase = Depends(get_db),
+):
+    result = await db.hara_operating_scenarios.delete_many({
+        "hara_study_id": hara_study_id,
+        "upload_method": "manual",
+    })
+    return {"deleted": result.deleted_count}
 
 @router.delete(
     "/{hara_study_id}/operating-scenarios/{scenario_id}",
@@ -380,16 +393,3 @@ async def delete_hazard(
     return result
 
 
-@router.delete(
-    "/{hara_study_id}/operating-scenarios/seeded",
-    summary="Delete all seeded operating scenarios for a study",
-)
-async def delete_seeded_scenarios(
-    hara_study_id: str,
-    db:            AsyncIOMotorDatabase = Depends(get_db),
-):
-    result = await db.hara_operating_scenarios.delete_many({
-        "hara_study_id": hara_study_id,
-        "upload_method": "manual",
-    })
-    return {"deleted": result.deleted_count}
