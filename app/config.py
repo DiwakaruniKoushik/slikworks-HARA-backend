@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     # ENVIRONMENT DETECTION
     # ==========================================================================
     ENVIRONMENT:         str = os.getenv("ENVIRONMENT", "local")
-    RAILWAY_ENVIRONMENT: str = os.getenv("RAILWAY_ENVIRONMENT", "")  # ✅ fixed typo from HAZOP
+    RAILWAY_ENVIRONMENT: str = os.getenv("RAILWAY_ENVIRONMENT", "")
 
     # ==========================================================================
     # MONGODB CONFIGURATION
@@ -49,7 +49,7 @@ class Settings(BaseSettings):
     # API CONFIGURATION
     # ==========================================================================
     API_V1_PREFIX: str = "/api/v1"
-    SERVICE_PORT:  int = int(os.getenv("PORT", "5004"))  
+    SERVICE_PORT:  int = int(os.getenv("PORT", "5004"))
 
     # ==========================================================================
     # CORS ORIGINS
@@ -118,6 +118,38 @@ class Settings(BaseSettings):
     COLLABORATION_WEBHOOK_SECRET: str = os.getenv("COLLABORATION_WEBHOOK_SECRET", "")
 
     # ==========================================================================
+    # RAG SERVICE
+    # URL is overridable via RAG_SERVICE_URL env var (set this on Railway once
+    # the RAG service is deployed and you have its public URL).
+    # Falls back to environment-aware defaults for local dev.
+    # ==========================================================================
+    @property
+    def rag_service_url(self) -> str:
+        # Explicit override always wins (set on Railway after deploying RAG service)
+        override = os.getenv("RAG_SERVICE_URL", "")
+        if override:
+            return override.rstrip("/")
+
+        env = self.RAILWAY_ENVIRONMENT or self.ENVIRONMENT
+        if env == "local":
+            return "http://127.0.0.1:5006"
+        elif env == "preview":
+            return "https://slikworks-rag-service-preview.up.railway.app"
+        elif env == "production":
+            return "https://slikworks-rag-service-production.up.railway.app"
+        return "http://127.0.0.1:5006"
+
+    RAG_SERVICE_URL: str = ""
+
+    # Shared secret for backend-to-backend auth with the RAG service.
+    # Must match INTERNAL_SECRET set in slikworks-rag-service Railway env vars.
+    # Generate with: python -c "import secrets; print(secrets.token_hex(32))"
+    INTERNAL_SECRET: str = os.getenv("INTERNAL_SECRET", "")
+
+    # Feature flag — set RAG_ENABLED=false to bypass RAG without code changes.
+    RAG_ENABLED: bool = os.getenv("RAG_ENABLED", "true").lower() == "true"
+
+    # ==========================================================================
     # OCR CONFIGURATION
     # ==========================================================================
     TESSERACT_CMD: str = os.getenv("TESSERACT_CMD", "")
@@ -142,19 +174,23 @@ class Settings(BaseSettings):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.ALLOWED_ORIGINS          = self.allowed_origins
+        self.ALLOWED_ORIGINS           = self.allowed_origins
         self.COLLABORATION_SERVICE_URL = self.collaboration_service_url
         self.COLLABORATION_BACKEND_URL = self.collaboration_backend_url
+        self.RAG_SERVICE_URL           = self.rag_service_url
 
         env = self.RAILWAY_ENVIRONMENT or self.ENVIRONMENT
-        print(f"🔧 HARA Backend Configuration:")  # ✅ updated label
-        print(f"   Environment: {env}")
-        print(f"   MongoDB URI: {self._mask_uri(self.MONGODB_URL)}")
-        print(f"   Database: {self.DATABASE_NAME}")
-        print(f"   Service Port: {self.SERVICE_PORT}")
-        print(f"   CORS Origins: {len(self.ALLOWED_ORIGINS)} configured")
+        print(f"🔧 HARA Backend Configuration:")
+        print(f"   Environment:           {env}")
+        print(f"   MongoDB URI:           {self._mask_uri(self.MONGODB_URL)}")
+        print(f"   Database:              {self.DATABASE_NAME}")
+        print(f"   Service Port:          {self.SERVICE_PORT}")
+        print(f"   CORS Origins:          {len(self.ALLOWED_ORIGINS)} configured")
         print(f"   Collaboration Service: {self.COLLABORATION_SERVICE_URL}")
         print(f"   Collaboration Backend: {self.COLLABORATION_BACKEND_URL}")
+        print(f"   RAG Service URL:       {self.RAG_SERVICE_URL}")
+        print(f"   RAG Enabled:           {self.RAG_ENABLED}")
+        print(f"   Internal Secret:       {'set' if self.INTERNAL_SECRET else '⚠️  NOT SET'}")
 
     @staticmethod
     def _mask_uri(uri: str) -> str:
