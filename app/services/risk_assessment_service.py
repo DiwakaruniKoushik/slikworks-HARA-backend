@@ -602,7 +602,7 @@ class RiskAssessmentService:
         # If server-side ASIL is QM (or None), safety goal and safe state
         # are not required regardless of what Claude returned.
         # ASIL is always server-side — Claude's output is never trusted for this.
-        is_qm = (asil is None or asil == ASILLevel.QM)
+        is_qm = (asil is None or asil == "QM")
         sg_id = f"SG-{safety_goal_sequence:03d}" if not is_qm else None
 
         changes = {
