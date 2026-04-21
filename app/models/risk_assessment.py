@@ -121,7 +121,7 @@ class RiskAssessmentBase(BaseModel):
     not_applicable_reason:      Optional[str]                  = None
     status:                     Optional[AssessmentStatus]     = None
     # temporary addition. Remove before production
-    rag_chunks:                 Optional[List[dict]]
+    rag_chunks:                 Optional[List[dict]]           = None         
 
 class RiskAssessmentCreate(RiskAssessmentBase):
     pass
@@ -148,7 +148,8 @@ class RiskAssessmentInDB(RiskAssessmentBase):
     comments:   List[RiskAssessmentCommentInDB] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
-
+    rag_chunks: Optional[List[dict]] = None
+    
     @model_validator(mode="before")
     @classmethod
     def coerce_comments(cls, values):
