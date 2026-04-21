@@ -120,6 +120,8 @@ class RiskAssessmentBase(BaseModel):
     not_applicable:             Optional[bool]                 = None
     not_applicable_reason:      Optional[str]                  = None
     status:                     Optional[AssessmentStatus]     = None
+    # temporary addition. Remove before production
+    rag_chunks:                 Optional[List[dict]]
 
 class RiskAssessmentCreate(RiskAssessmentBase):
     pass
@@ -194,6 +196,8 @@ class RiskAssessmentResponse(BaseModel):
     not_applicable:             Optional[bool]                 = None
     not_applicable_reason:      Optional[str]                  = None
     status:                     Optional[AssessmentStatus]     = None
+    # temporary addition: Remove before production
+    rag_chunks:                 Optional[List[dict]]           = None
 
     model_config = ConfigDict(
         from_attributes=True,
