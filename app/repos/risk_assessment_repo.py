@@ -221,3 +221,54 @@ class RiskAssessmentRepository:
             )
             updated += result.modified_count
         return updated
+    
+    
+    
+    # --- Exposure-driven ASIL recompute ------
+    
+    async def recompute_asil_for_scenario(
+        self,
+        hara_study_id: str,
+        scenario_id:   str,
+        new_exposure:  str,
+    ) -> int:
+        """
+        Recompute and persist ASIL for all generated assessments tied to a
+        specific scenario when its exposure level changes.
+ 
+        Skips:
+        - N/A assessments
+        - Assessments missing severity or controllability (not yet generated)
+ 
+        Returns the number of documents updated.
+        """
+        from app.models.risk_assessment import compute_asil
+ 
+        cursor = self.collection.find({
+            "hara_study_id":   hara_study_id,
+            "scenario_id":     scenario_id,
+            "not_applicable":  {"$ne": True},
+            "severity":        {"$ne": None},
+            "controllability": {"$ne": None},
+        })
+        docs = await cursor.to_list(length=None)
+ 
+        updated = 0
+        for doc in docs:
+            s = doc.get("severity")
+            c = doc.get("controllability")
+            if not s or not c:
+                continue
+            new_asil = compute_asil(new_exposure, s, c)
+            await self.collection.update_one(
+                {"_id": doc["_id"]},
+                {"$set": {
+                    "asil":       new_asil,
+                    "exposure":   new_exposure,
+                    "updated_at": datetime.utcnow(),
+                }},
+            )
+            updated += 1
+ 
+        return updated
+    

@@ -202,9 +202,27 @@ async def update_scenario(
     updated_by:    str                  = Query(default="system"),
     db:            AsyncIOMotorDatabase = Depends(get_db),
 ):
+    from app.repos.risk_assessment_repo import RiskAssessmentRepository
+ 
     svc    = HaraDataService(db)
     doc    = await svc.os_repo.get_by_id(scenario_id)
     result = await svc.update_scenario(scenario_id, data)
+ 
+    # If exposure changed, recompute ASIL on all linked risk assessments
+    if data.exposure is not None and doc:
+        ra_repo = RiskAssessmentRepository(db)
+        updated_count = await ra_repo.recompute_asil_for_scenario(
+            hara_study_id=hara_study_id,
+            scenario_id=scenario_id,
+            new_exposure=data.exposure,
+        )
+        if updated_count > 0:
+            import logging
+            logging.getLogger(__name__).info(
+                f"[ASIL] Recomputed ASIL for {updated_count} assessment(s) "
+                f"after exposure change on scenario {scenario_id} → {data.exposure}"
+            )
+ 
     if doc:
         await _webhook(doc.project_id, updated_by, hara_study_id,
                        metadata={"changeType": "operating_scenario_edit", "scenarioId": scenario_id})
