@@ -7,7 +7,7 @@ class Database:
 db = Database()
 
 async def get_database():
-    return db.client[settings.DATABASE_NAME]
+    return db.client[settings.MONGODB_DATABASE]
 
 async def connect_to_mongo():
     db.client = AsyncIOMotorClient(settings.MONGODB_URL)
