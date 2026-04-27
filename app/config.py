@@ -180,17 +180,17 @@ class Settings(BaseSettings):
         self.RAG_SERVICE_URL           = self.rag_service_url
 
         env = self.RAILWAY_ENVIRONMENT or self.ENVIRONMENT
-        print(f"🔧 HARA Backend Configuration:")
+        print(f"HARA Backend Configuration:")
         print(f"   Environment:           {env}")
         print(f"   MongoDB URI:           {self._mask_uri(self.MONGODB_URL)}")
-        print(f"   Database:              {self.DATABASE_NAME}")
+        print(f"   Database:              {self.MONGODB_DATABASE}")
         print(f"   Service Port:          {self.SERVICE_PORT}")
         print(f"   CORS Origins:          {len(self.ALLOWED_ORIGINS)} configured")
         print(f"   Collaboration Service: {self.COLLABORATION_SERVICE_URL}")
         print(f"   Collaboration Backend: {self.COLLABORATION_BACKEND_URL}")
         print(f"   RAG Service URL:       {self.RAG_SERVICE_URL}")
         print(f"   RAG Enabled:           {self.RAG_ENABLED}")
-        print(f"   Internal Secret:       {'set' if self.INTERNAL_SECRET else '⚠️  NOT SET'}")
+        print(f"   Internal Secret:       {'set' if self.INTERNAL_SECRET else 'NOT SET'}")
 
     @staticmethod
     def _mask_uri(uri: str) -> str:
