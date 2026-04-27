@@ -389,7 +389,7 @@ Return ONLY a valid JSON array — no markdown, no explanation, no preamble:
     "scenario_id": "<exact id string provided>",
     "recommended": <true|false>,
     "confidence": "<high|medium|low>",
-    "rationale": "<one sentence per relevant function: which function, what insufficiency mode, what triggering condition in this scenario>"
+    "rationale": "<two sentences per relevant function: which function, what insufficiency mode, what triggering condition in this scenario>"
   }
 ]
 
