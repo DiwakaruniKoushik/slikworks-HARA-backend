@@ -3,8 +3,10 @@ import json
 import logging
 import math
 import re
+from collections import defaultdict
 from typing import List, Optional
 
+from bson import ObjectId
 from fastapi import HTTPException, status
 import httpx
 from motor.motor_asyncio import AsyncIOMotorDatabase
@@ -21,6 +23,7 @@ from app.models.risk_assessment import (
     AddRiskAssessmentCommentRequest,
     RiskAssessmentCommentInDB,
     compute_asil,
+    compute_unreasonable_risk,
 )
 from app.repos.risk_assessment_repo import RiskAssessmentRepository
 
@@ -30,16 +33,14 @@ logger = logging.getLogger(__name__)
 # ── Batch size for parallel AI calls ─────────────────────────────────────────
 _GENERATION_BATCH_SIZE = 10
 
-# ── Controllability int map ───────────────────────────────────────────────────
+# ── Controllability int maps ──────────────────────────────────────────────────
 _C_MAP = {"C0": 0, "C1": 1, "C2": 2, "C3": 3}
 _C_INV = {0: "C0", 1: "C1", 2: "C2", 3: "C3"}
 
 # ── Automation types that use weighted controllability ────────────────────────
-# Includes old value (driver_in_car_autonomous) for backward compatibility
-# with existing MongoDB documents.
 _WEIGHTED_CTRL_TYPES = {
     "driver_in_vehicle_autonomous",
-    "driver_in_car_autonomous",   # legacy — kept for backward compat
+    "driver_in_car_autonomous",   # legacy
 }
 
 
@@ -51,7 +52,7 @@ def get_anthropic_client() -> AsyncAnthropic:
 
 # =============================================================================
 # RAG CONTEXT FETCHER
-# Returns (context_block, chunks) — chunks stored in assessment for testing.
+# Supports both iso26262 (Parts 1+3) and iso21448 (SOTIF).
 # Never raises — all failures degrade gracefully to zero-shot generation.
 # =============================================================================
 
@@ -59,14 +60,19 @@ async def _fetch_rag_context(
     hazard_name:          str,
     hazard_description:   str,
     scenario_description: str,
+    standard:             str = "iso26262",
 ) -> tuple[str, list]:
     """
-    Call the SLIKWORKS RAG service to retrieve ISO 26262 context.
+    Call the SLIKWORKS RAG service to retrieve ISO standard context.
+
+    Args:
+        standard: "iso26262" (default) or "iso21448".
+                  Controls the query template and the Pinecone metadata filter
+                  used by the RAG service.
 
     Returns:
-        (context_block, chunks)
-        context_block: formatted string ready for prompt injection
-        chunks:        list of raw chunk dicts for storage/display
+        (context_block, raw_chunks)
+        Both are empty on any failure — caller proceeds zero-shot.
     """
     if not settings.RAG_ENABLED:
         logger.info("[RAG] RAG_ENABLED=false — skipping retrieval")
@@ -76,18 +82,30 @@ async def _fetch_rag_context(
         logger.warning("[RAG] RAG_SERVICE_URL not set — skipping retrieval")
         return "", []
 
-    query = (
-        f"ISO 26262 Part 3 guidance for: "
-        f"Hazard: {hazard_name}. "
-        f"{hazard_description or ''}. "
-        f"Operating scenario: {scenario_description}"
-    ).strip()
-
-    payload = {
-        "query":  query,
-        "parts":  [1, 3],
-        "caller": "hara",
-    }
+    if standard == "iso21448":
+        query = (
+            f"ISO 21448 SOTIF guidance for: "
+            f"Hazard: {hazard_name}. "
+            f"{hazard_description or ''}. "
+            f"Operating scenario: {scenario_description}"
+        ).strip()
+        payload = {
+            "query":    query,
+            "standard": "iso21448",
+            "caller":   "hara",
+        }
+    else:
+        query = (
+            f"ISO 26262 Part 3 guidance for: "
+            f"Hazard: {hazard_name}. "
+            f"{hazard_description or ''}. "
+            f"Operating scenario: {scenario_description}"
+        ).strip()
+        payload = {
+            "query":  query,
+            "parts":  [1, 3],
+            "caller": "hara",
+        }
 
     headers = {}
     if settings.INTERNAL_SECRET:
@@ -109,24 +127,23 @@ async def _fetch_rag_context(
             timed_out       = data.get("timed_out", False)
 
             if timed_out:
-                logger.warning("[RAG] RAG service timed out — falling back to zero-shot")
+                logger.warning(f"[RAG:{standard}] RAG service timed out — falling back to zero-shot")
                 return "", []
 
             if context_block:
-                logger.info(f"[RAG] Retrieved {chunks_returned} chunks for prompt injection")
-                # Log the first 800 chars of the context block for debugging
+                logger.info(f"[RAG:{standard}] Retrieved {chunks_returned} chunks for prompt injection")
                 preview = context_block[:800] + ("..." if len(context_block) > 800 else "")
-                logger.info(f"[RAG] Context block preview:\n{preview}")
+                logger.info(f"[RAG:{standard}] Context block preview:\n{preview}")
             else:
-                logger.info("[RAG] No chunks above threshold — proceeding zero-shot")
+                logger.info(f"[RAG:{standard}] No chunks above threshold — proceeding zero-shot")
 
             return context_block, raw_chunks
 
     except httpx.TimeoutException:
-        logger.warning("[RAG] Request to RAG service timed out — falling back to zero-shot")
+        logger.warning(f"[RAG:{standard}] Request timed out — falling back to zero-shot")
         return "", []
     except Exception as exc:
-        logger.error(f"[RAG] RAG service call failed (non-fatal): {exc}")
+        logger.error(f"[RAG:{standard}] RAG service call failed (non-fatal): {exc}")
         return "", []
 
 
@@ -153,16 +170,10 @@ def _extract_json(raw: str) -> dict:
 
 # =============================================================================
 # SEVERITY SECTION BUILDER
-# Returns the appropriate severity guidance based on vehicle type.
-# Injected into the user prompt so the system prompt stays cacheable.
+# Vehicle-type specific. Injected into user prompt (not system) for cacheability.
 # =============================================================================
 
 def _build_severity_section(vehicle_type: str) -> str:
-    """
-    Returns severity classification guidance appropriate for the vehicle type.
-    Delta-v thresholds are only meaningful for passenger cars.
-    Other vehicle types use standard S0-S3 descriptors.
-    """
     if vehicle_type == "passenger_car":
         return """ISO 26262 Severity scale:
 S0 = No injuries
@@ -204,13 +215,12 @@ the vehicle and the struck object/person). Use the following thresholds as your 
     S0 if delta-v ≤ 10 km/h
 
 When the scenario does not involve a direct collision, apply S0–S3 descriptors directly.
-
 In severity_rationale: state the collision type, estimate the likely delta-v range,
 cite the applicable threshold, and state the resulting severity.
 Always state in severity_rationale how vehicle type and max speed influenced delta-v."""
 
     elif vehicle_type == "motorcycle":
-        return """ISO 26262 Severity scale:
+        return """Severity scale:
 S0 = No injuries
 S1 = Light to moderate injuries
 S2 = Severe to life-threatening injuries (survival probable)
@@ -226,7 +236,7 @@ Apply severity using the following guidance:
 
     elif vehicle_type in ("mid_size_truck", "heavy_duty_truck_bus"):
         label = "mid-size truck" if vehicle_type == "mid_size_truck" else "heavy duty truck / bus"
-        return f"""ISO 26262 Severity scale:
+        return f"""Severity scale:
 S0 = No injuries
 S1 = Light to moderate injuries
 S2 = Severe to life-threatening injuries (survival probable)
@@ -242,8 +252,7 @@ Vehicle type is a {label.upper()}. Apply severity using the following guidance:
 - Always reference vehicle mass and cargo implications in severity_rationale."""
 
     else:
-        # Unknown / not specified — use generic guidance
-        return """ISO 26262 Severity scale:
+        return """Severity scale:
 S0 = No injuries
 S1 = Light to moderate injuries
 S2 = Severe to life-threatening injuries (survival probable)
@@ -256,7 +265,7 @@ speed, and collision geometry."""
 
 
 # =============================================================================
-# PROMPTS
+# ISO 26262 PROMPTS
 # =============================================================================
 
 _SYSTEM_PROMPT = """You are an expert ISO 26262 functional safety engineer specialising in
@@ -284,80 +293,38 @@ Output MUST be valid JSON matching this exact schema:
 Not Applicable Rules:
 - Set not_applicable=true ONLY in these two specific cases:
   * The hazard physically CANNOT manifest due to the laws of physics in this scenario.
-    Example: "loss of braking" when vehicle is stationary with ignition off.
-  * The hazard occurring would have ZERO consequence to any person under any conceivable
-    circumstance in this scenario.
-- The scenario description IS the operating context — it is always provided. Never cite
-  "no scenario provided" or "cannot be assessed" as a reason. If a scenario exists, assess it.
-- Do NOT set not_applicable=true for:
-  * Low severity outcomes — assess with S0/S1 and derive QM
-  * Low probability or unlikely events — assess with appropriate E level
-  * Scenarios with brief descriptions — assess with the information given
-  * Any uncertainty — uncertainty means assess with conservative values, not skip
-- The bar for not_applicable is extremely high.
-  When in doubt: assess with S0, C0 → result will be QM. That is correct behaviour.
+  * The hazard occurring would have ZERO consequence to any person under any conceivable circumstance.
+- Do NOT set not_applicable=true for low severity outcomes — assess with S0/S1 and derive QM.
+- Do NOT set not_applicable=true for uncertainty — assess with conservative values instead.
+- The bar for not_applicable is extremely high. When in doubt: assess with S0, C0 → result will be QM.
 - When not_applicable=true: set all other fields to null except not_applicable_reason.
 - When not_applicable=false: not_applicable_reason must be null, all other fields must be populated.
 
 User Assumptions:
-- The user has provided explicit assumptions about the vehicle, its environment, and operating
-  conditions. These assumptions MUST be treated as hard constraints — they define the scope
-  and context of the entire HARA study.
-- If an assumption directly restricts a scenario (e.g. "vehicle only operates below 30 km/h"),
-  apply it when estimating delta-v and severity.
-- If an assumption expands risk (e.g. "vehicle carries hazardous cargo"), lean toward higher
-  severity ratings and justify it in severity_rationale.
-- Always reference the most relevant assumption(s) in your rationale when they influenced
-  your assessment. Failure to consider assumptions is a non-conformance under ISO 26262.
+- Treat as hard constraints. Reference the most relevant assumption(s) in your rationale.
+- If an assumption restricts a scenario, apply it to delta-v and severity estimation.
 
 Controllability:
-Controllability of a hazardous event refers to the ability of the driver or a traffic
-participant to avoid harm. Even if one of them (driver / traffic participant) is able to
-avoid harm, the hazardous event becomes more controllable.
-
 C0 = Controllable in general
 C1 = Simply controllable (>99% of average drivers/participants can avoid harm)
-C2 = Normally controllable (90-99% of average drivers/participants can avoid harm)
-C3 = Difficult to control (<90% of average drivers/participants can avoid harm)
+C2 = Normally controllable (90-99% can avoid harm)
+C3 = Difficult to control (<90% can avoid harm)
 
-You must ALWAYS provide both:
-  driver_controllability              — can the driver avoid harm? (C0–C3)
-  traffic_participant_controllability — can other road users avoid harm? (C0–C3)
+Always provide both driver_controllability and traffic_participant_controllability.
 
-Final controllability rules (how to set the "controllability" field):
-- For "Driver in Vehicle — Non-Autonomous": set controllability = driver_controllability.
-  traffic_participant_controllability is still required but does not affect the final value.
-- For "Driver in Vehicle — Autonomous": the final controllability is computed server-side
-  as the ceiling of the weighted average of both sub-values (50/50 weight).
-  Still provide your best estimate in the "controllability" field — the server will override it.
-- For "Driver not in Vehicle — Autonomous": set controllability = traffic_participant_controllability,
-  as there is no driver to intervene. The driver_controllability should be C3 in this case.
-
-When automation type is provided:
-- "Driver in Vehicle — Non-Autonomous": standard controllability reasoning applies.
-- "Driver in Vehicle — Autonomous": the vehicle may intervene but human override is limited;
-  lean toward C2 or C3 for driver_controllability.
-- "Driver not in Vehicle — Autonomous": no driver present; set driver_controllability=C3
-  and weight traffic_participant_controllability heavily.
-Always reference the automation type in controllability_rationale.
+Final controllability rules:
+- Driver in Vehicle — Non-Autonomous: controllability = driver_controllability
+- Driver in Vehicle — Autonomous: server computes weighted average; still provide your estimate
+- Driver not in Vehicle — Autonomous: controllability = traffic_participant_controllability; driver_controllability = C3
 
 Safety Goal Rules:
-- If the computed ASIL is QM: set safety_goal=null and safe_state=null.
-- If ASIL is A, B, C, or D: generate a safety goal that:
-  * Begins with "Prevent", "Avoid", or "Ensure"
-  * Addresses the ROOT hazardous behaviour at the highest abstraction level
-  * Do not include scenario-specific details such as speed, road type, location,
-    or operating conditions — the goal must apply across all scenarios for this hazard
-  * Is solution-agnostic
-  * Is a single, clear, concise sentence
+- If computed ASIL is QM: set safety_goal=null and safe_state=null.
+- If ASIL is A–D: generate a goal beginning with "Prevent", "Avoid", or "Ensure".
+  * Addresses the ROOT hazardous behaviour at highest abstraction level.
+  * Solution-agnostic, scenario-agnostic, single sentence.
 
 Safe State Rules:
-- If the computed ASIL is QM: set safe_state=null.
-- If ASIL is A, B, C, or D: generate a safe state that:
-  * Describes the vehicle condition with no unreasonable risk
-  * Is written at a high abstraction level
-  * Is solution-agnostic
-  * Is a single, clear, concise sentence"""
+- If ASIL is QM: null. Otherwise: solution-agnostic, single sentence."""
 
 
 def _build_user_prompt(
@@ -372,6 +339,249 @@ def _build_user_prompt(
     assumptions:          list[str],
     vehicle_type:         str = "",
     rag_context:          str = "",
+) -> str:
+    vehicle_block = ""
+    if vehicle_info:
+        lines = []
+        if vehicle_info.get("vehicle_type"):
+            lines.append(f"  Vehicle Type: {vehicle_info['vehicle_type']}")
+        if vehicle_info.get("max_speed") is not None:
+            lines.append(f"  Max Speed: {vehicle_info['max_speed']} km/h")
+        if vehicle_info.get("max_acceleration") is not None:
+            lines.append(f"  Max Acceleration: {vehicle_info['max_acceleration']} m/s²")
+        if vehicle_info.get("max_deceleration") is not None:
+            lines.append(f"  Max Deceleration: {vehicle_info['max_deceleration']} m/s²")
+        if lines:
+            vehicle_block = "\nVehicle Information:\n" + "\n".join(lines)
+
+    automation_block = ""
+    if automation_type:
+        _automation_labels = {
+            "driver_in_vehicle_autonomous":     "Driver in Vehicle — Autonomous",
+            "driver_in_car_autonomous":         "Driver in Vehicle — Autonomous",
+            "driver_in_vehicle_non_autonomous": "Driver in Vehicle — Non-Autonomous",
+            "driver_in_car_non_autonomous":     "Driver in Vehicle — Non-Autonomous",
+            "driver_not_in_vehicle_autonomous": "Driver not in Vehicle — Autonomous",
+            "driver_not_in_car_autonomous":     "Driver not in Vehicle — Autonomous",
+        }
+        label = _automation_labels.get(automation_type, automation_type)
+        automation_block = f"\nVehicle Automation Type: {label}"
+
+    assumptions_block = ""
+    if assumptions:
+        lines = [f"  {i+1}. {a}" for i, a in enumerate(assumptions)]
+        assumptions_block = (
+            "\nUser-Defined Assumptions (MUST be treated as hard constraints — "
+            "reference the most relevant ones in your rationale):\n"
+            + "\n".join(lines)
+        )
+
+    severity_section = _build_severity_section(vehicle_type)
+    rag_block = f"\n\n{rag_context}" if rag_context else ""
+
+    return f"""Hazard ID: {hazard_id}
+Hazard Name: {hazard_name}
+Hazard Description: {hazard_description or 'Not provided'}
+Operating Scenario: {scenario_description}
+
+User-provided Exposure Level: {exposure}
+User-provided Exposure Rationale: {exposure_rationale}
+{vehicle_block}{automation_block}{assumptions_block}
+
+{severity_section}{rag_block}
+
+Perform the HARA assessment for this hazard-scenario pair."""
+
+
+# =============================================================================
+# SOTIF (ISO 21448) PROMPTS
+# =============================================================================
+
+_SOTIF_SYSTEM_PROMPT = """You are an expert ISO 21448 (SOTIF) functional safety engineer
+specialising in Hazard Analysis and Risk Assessment for the Safety of the Intended Functionality.
+
+CRITICAL SOTIF CONTEXT:
+You are NOT assessing random hardware faults or software errors — that is ISO 26262.
+You are assessing whether the INTENDED BEHAVIOUR of the system, when it operates correctly
+but INSUFFICIENTLY due to performance limitations, environmental triggering conditions, or
+operational design domain boundaries, can lead to a hazard in this operating scenario.
+
+The hazard is associated with specific vehicle functions and their insufficiency modes
+(guidewords from a HAZOP analysis). Your assessment must be grounded in whether those
+insufficiencies can materialise in the given operating scenario.
+
+The exposure level is already provided by the user — do NOT generate it.
+Severity guidance specific to the vehicle type is provided in the user prompt — follow it exactly.
+
+Output MUST be valid JSON matching this exact schema — nothing else, no markdown, no explanation:
+{
+  "not_applicable": <true|false>,
+  "not_applicable_reason": "<one sentence or null>",
+  "hazardous_event": "<concise description of harm if the function operates insufficiently in this scenario, or null if not_applicable>",
+  "severity": "<S0|S1|S2|S3 or null if not_applicable>",
+  "severity_rationale": "<1-2 sentences justifying severity — reference the specific insufficiency mode and how it leads to harm, or null if not_applicable>",
+  "driver_controllability": "<C0|C1|C2|C3 or null if not_applicable>",
+  "traffic_participant_controllability": "<C0|C1|C2|C3 or null if not_applicable>",
+  "controllability": "<C0|C1|C2|C3 or null if not_applicable>",
+  "controllability_rationale": "<1-2 sentences or null if not_applicable>",
+  "safety_goal": "<goal beginning with Prevent/Avoid/Ensure — or null if not_applicable OR severity=S0 OR controllability=C0>",
+  "safe_state": "<one sentence safe vehicle state — or null if not_applicable OR severity=S0 OR controllability=C0>"
+}
+
+Not Applicable Rules:
+- Set not_applicable=true ONLY when the functional insufficiency physically CANNOT be triggered
+  in this scenario under any conditions, OR when it would have zero consequence to any person.
+- Do NOT use not_applicable for low-severity outcomes — assess with S0 and derive no safety goal naturally.
+- The bar is extremely high. When in doubt: assess conservatively. S0 or C0 will yield no safety goal.
+- When not_applicable=true: set all other fields to null except not_applicable_reason.
+- When not_applicable=false: not_applicable_reason must be null, all other fields must be populated.
+
+Hazardous Event:
+- Describe the harm that results when the function operates INSUFFICIENTLY (not fails completely)
+  in this specific operating scenario.
+- Reference the specific function and insufficiency mode (guideword) from the provided context.
+- The guideword defines the physical nature of the insufficiency — apply it to the function's
+  primary output parameter as defined in the HAZOP Guideword Reference below.
+- Example: "Lane keeping function activates too late — vehicle drifts into adjacent lane before
+  correction, causing sideswipe collision with overtaking vehicle."
+
+HAZOP Guideword Reference — interpret each guideword exactly as defined below.
+Apply the definition to the function's PRIMARY OUTPUT. The meaning is fixed and must not
+change between scenarios:
+
+NO / NOT:     Complete absence of the intended function. Function never occurs.
+              e.g. AEB NO = braking system does not activate at all.
+
+STOPS:        Function begins correctly then ceases mid-operation.
+              e.g. AEB STOPS = braking activates then unexpectedly halts during the event.
+
+UNINTENDED:   Function activates without being commanded or required by system conditions.
+              e.g. AEB UNINTENDED = braking occurs outside defined operating conditions.
+
+LOCKED:       Function/signal becomes fixed and cannot change despite varying inputs.
+              e.g. AEB LOCKED = actuator stuck at fixed braking level, cannot release or vary.
+
+MORE:         Output exceeds intended magnitude, frequency, or duration.
+              Applicable to analog-type functions and signals ONLY.
+              NOT applicable to activation/deactivation type functions.
+              e.g. MORE braking force = excessive deceleration beyond specification.
+
+LESS:         Output is below intended magnitude, frequency, or duration.
+              Applicable to analog-type functions and signals ONLY.
+              NOT applicable to activation/deactivation type functions.
+              e.g. LESS braking force = insufficient deceleration relative to design intent.
+
+EARLY:        Function/event occurs before the intended time.
+              e.g. AEB EARLY = braking activates before sensor stabilization or threat confirmation.
+
+LATE:         Function/event occurs after the intended time.
+              e.g. AEB LATE = delayed braking response, threat already critical before activation.
+
+REVERSE:      Direction, polarity, sequence, or logical meaning is opposite to design intent.
+              e.g. AEB REVERSE = torque sign inversion causing acceleration instead of deceleration.
+              e.g. Steering REVERSE = correction applied in wrong direction, amplifying the deviation.
+
+UNEVEN:       Parameter varies inconsistently when uniformity or symmetry is expected.
+              Applicable ONLY when symmetry is expected across channels or components.
+              e.g. UNEVEN braking = asymmetric brake force left vs right causing yaw.
+
+INTERMITTENT: Function repeatedly starts and stops unpredictably.
+              e.g. AEB INTERMITTENT = sporadic braking activation/deactivation cycles during event.
+
+CRITICAL CONSISTENCY RULE:
+Each guideword has ONE physical meaning when applied to a given function's output.
+That meaning does not change between scenarios in the same assessment batch.
+Before assessing any scenario: determine what "[guideword] of [function output]" means
+physically (using the definitions above), then apply that same interpretation uniformly
+across ALL scenarios. Never re-derive the guideword meaning per scenario.
+
+Severity (same scale as always):
+S0 = No injuries
+S1 = Light to moderate injuries
+S2 = Severe to life-threatening (survival probable)
+S3 = Life-threatening to fatal (survival uncertain)
+Severity guidance specific to vehicle type is provided in the user prompt — follow it exactly.
+
+Controllability:
+C0 = Controllable in general
+C1 = Simply controllable (>99% can avoid harm)
+C2 = Normally controllable (90-99% can avoid harm)
+C3 = Difficult to control (<90% can avoid harm)
+
+SOTIF Controllability Calibration:
+The key distinction from ISO 26262 is onset — a functional insufficiency is typically
+gradual, not sudden. Use this to calibrate across the full scale:
+
+C0 — The insufficiency produces a clearly perceivable signal (warning, sound, or
+     noticeable vehicle behaviour change) with sufficient time and space for the driver
+     or traffic participant to respond fully. No harm results if normal action is taken.
+     Example: minor lane drift on an empty road that the driver immediately corrects.
+
+C1 — Onset is gradual and perceivable. >99% of attentive drivers can detect and respond
+     in time. Applies to low-speed scenarios, clear environmental conditions, or
+     insufficiencies with obvious physical manifestation that allow easy intervention.
+     Example: slight speed creep in adaptive cruise on clear highway — driver notices
+     and overrides immediately.
+
+C2 — Onset is gradual but requires active attention to detect. 90-99% of drivers can
+     respond. Typical for highway or urban scenarios where the insufficiency develops
+     over 1-3 seconds and a monitoring driver would notice but requires deliberate action.
+     Example: late AEB activation at moderate speed — most drivers can supplement braking.
+
+C3 — One or more of the following applies:
+     * The insufficiency produces a sudden-effective physical outcome despite gradual onset
+       (unintended braking, abrupt steering correction, unexpected acceleration).
+     * The driver is in an autonomous monitoring role and may be disengaged from active
+       driving (out-of-the-loop effect cancels the gradual onset advantage).
+     * Environmental conditions (night, rain, tunnel, glare) mask the insufficiency until
+       too late to respond.
+     * The scenario provides very short time-to-harm (high-speed, close following distance).
+     Example: unintended AEB in a tunnel at highway speed — following traffic cannot react.
+
+Automation-type specific guidance:
+- Driver in Vehicle — Non-Autonomous: driver is actively engaged. Gradual onset fully
+  applies. C0 and C1 are realistic for many SOTIF scenarios — do NOT default to C2/C3
+  without specific justification from the scenario.
+- Driver in Vehicle — Autonomous: driver is in a monitoring role and may be disengaged.
+  The out-of-the-loop effect typically cancels the gradual onset advantage. Default to
+  C2 unless the scenario explicitly provides a re-engagement signal. Use C3 if the
+  insufficiency produces a sudden physical effect.
+- Driver not in Vehicle — Autonomous: set driver_controllability=C3 always. Focus
+  entirely on traffic_participant_controllability using the scale above.
+
+Always provide both driver_controllability and traffic_participant_controllability.
+Reference the automation type and specific onset characteristics in controllability_rationale.
+
+Final controllability rules:
+- Driver in Vehicle — Non-Autonomous: controllability = driver_controllability
+- Driver in Vehicle — Autonomous: server computes weighted average; still provide your estimate
+- Driver not in Vehicle — Autonomous: controllability = traffic_participant_controllability; driver_controllability = C3
+
+Safety Goal and Safe State Rules:
+- If severity=S0 OR controllability=C0: set safety_goal=null, safe_state=null
+- Otherwise (severity>S0 AND controllability>C0):
+  * safety_goal must begin with "Prevent", "Avoid", or "Ensure"
+  * Must address the ROOT functional insufficiency at the highest abstraction level
+  * Solution-agnostic, scenario-agnostic, single sentence
+  * safe_state: solution-agnostic, single sentence, describes vehicle condition with no unreasonable risk
+
+User Assumptions:
+- Treat as hard constraints. Reference the most relevant ones in your rationale."""
+
+
+def _build_sotif_user_prompt(
+    hazard_id:                str,
+    hazard_name:              str,
+    hazard_description:       str,
+    scenario_description:     str,
+    exposure:                 str,
+    exposure_rationale:       str,
+    vehicle_info:             dict,
+    automation_type:          str,
+    assumptions:              list[str],
+    function_guideword_links: list,
+    vehicle_type:             str = "",
+    rag_context:              str = "",
 ) -> str:
     # ── Vehicle info block ────────────────────────────────────────────────────
     vehicle_block = ""
@@ -391,14 +601,13 @@ def _build_user_prompt(
     # ── Automation block ──────────────────────────────────────────────────────
     automation_block = ""
     if automation_type:
-        # Map stored values to human-readable labels for the prompt
         _automation_labels = {
             "driver_in_vehicle_autonomous":     "Driver in Vehicle — Autonomous",
-            "driver_in_car_autonomous":         "Driver in Vehicle — Autonomous",   # legacy
+            "driver_in_car_autonomous":         "Driver in Vehicle — Autonomous",
             "driver_in_vehicle_non_autonomous": "Driver in Vehicle — Non-Autonomous",
-            "driver_in_car_non_autonomous":     "Driver in Vehicle — Non-Autonomous",  # legacy
+            "driver_in_car_non_autonomous":     "Driver in Vehicle — Non-Autonomous",
             "driver_not_in_vehicle_autonomous": "Driver not in Vehicle — Autonomous",
-            "driver_not_in_car_autonomous":     "Driver not in Vehicle — Autonomous",  # legacy
+            "driver_not_in_car_autonomous":     "Driver not in Vehicle — Autonomous",
         }
         label = _automation_labels.get(automation_type, automation_type)
         automation_block = f"\nVehicle Automation Type: {label}"
@@ -408,18 +617,39 @@ def _build_user_prompt(
     if assumptions:
         lines = [f"  {i+1}. {a}" for i, a in enumerate(assumptions)]
         assumptions_block = (
-            "\nUser-Defined Assumptions (MUST be treated as hard constraints — "
-            "reference the most relevant ones in your rationale):\n"
+            "\nUser-Defined Assumptions (hard constraints — reference relevant ones in rationale):\n"
             + "\n".join(lines)
         )
 
-    # ── Severity guidance — vehicle-type specific ─────────────────────────────
+    # ── Function × guideword block ────────────────────────────────────────────
+    fgl_block = ""
+    if function_guideword_links:
+        func_gws: dict[str, list[str]] = defaultdict(list)
+        for fgl in function_guideword_links:
+            fn = fgl.get("function_name") or fgl.get("functionName", "")
+            gw = fgl.get("guideword_name") or fgl.get("guidewordName", "")
+            if fn and gw and gw not in func_gws[fn]:
+                func_gws[fn].append(gw)
+
+        if func_gws:
+            fn_count = len(func_gws)
+            lines = [
+                f"\nFunctions and their insufficiency modes from HAZOP ({fn_count} unique function(s)):",
+                "These represent known ways each function can operate insufficiently.",
+                "Your hazardous_event and rationale MUST reference the specific function(s) involved.",
+                "Apply the guideword definitions from the HAZOP Guideword Reference above.",
+            ]
+            for fn, gws in func_gws.items():
+                lines.append(f"  Function: {fn}")
+                for gw in gws:
+                    lines.append(f"    • Insufficiency mode: {gw}")
+            fgl_block = "\n".join(lines)
+
+    # ── Severity section ──────────────────────────────────────────────────────
     severity_section = _build_severity_section(vehicle_type)
 
     # ── RAG context block ─────────────────────────────────────────────────────
-    rag_block = ""
-    if rag_context:
-        rag_block = f"\n\n{rag_context}"
+    rag_block = f"\n\n{rag_context}" if rag_context else ""
 
     return f"""Hazard ID: {hazard_id}
 Hazard Name: {hazard_name}
@@ -428,18 +658,19 @@ Operating Scenario: {scenario_description}
 
 User-provided Exposure Level: {exposure}
 User-provided Exposure Rationale: {exposure_rationale}
-{vehicle_block}{automation_block}{assumptions_block}
+{vehicle_block}{automation_block}{assumptions_block}{fgl_block}
 
 {severity_section}{rag_block}
 
-Perform the HARA assessment for this hazard-scenario pair."""
+Perform the SOTIF HARA assessment for this hazard-scenario pair.
+Focus on functional insufficiency — not fault or failure."""
 
 
 # =============================================================================
-# DEDUP PROMPT
+# DEDUP PROMPT (shared by ISO 26262 and SOTIF — operates on goal text only)
 # =============================================================================
 
-_DEDUP_SYSTEM_PROMPT = """You are an expert ISO 26262 functional safety engineer.
+_DEDUP_SYSTEM_PROMPT = """You are an expert functional safety engineer.
 You are given a list of safety goals and their associated safe states generated for a HARA study.
 Your task is to identify groups of goals that express the same or sufficiently similar safety
 intent and consolidate them.
@@ -455,8 +686,7 @@ Return ONLY a valid JSON array — no markdown, no explanation, no preamble:
 
 Merging rules:
 - Merge aggressively: if two goals address the same root hazardous behaviour, merge them
-  even if the wording or scenario context differs. The test is: would a single canonical
-  goal reasonably cover all members? If yes, merge.
+  even if the wording or scenario context differs.
 - Do NOT merge goals that address fundamentally different hazardous behaviours.
 - Every safety goal ID in the input must appear in exactly one group in the output.
 - A group with one member means that goal is unique — still include it.
@@ -483,11 +713,12 @@ def _build_dedup_prompt(goals: list[dict]) -> str:
 
 class RiskAssessmentService:
     def __init__(self, db: AsyncIOMotorDatabase):
-        self.repo          = RiskAssessmentRepository(db)
-        self.hazards_col   = db["hara_hazards"]
-        self.scenarios_col = db["hara_operating_scenarios"]
-        self.mappings_col  = db["hara_mappings"]
-        self.studies_col   = db["hara_vehicle_info"]
+        self.repo              = RiskAssessmentRepository(db)
+        self.hazards_col       = db["hara_hazards"]
+        self.scenarios_col     = db["hara_operating_scenarios"]
+        self.mappings_col      = db["hara_mappings"]
+        self.studies_col       = db["hara_vehicle_info"]
+        self.hara_studies_col  = db["hara_studies"]
 
     def _to_response(self, assessment) -> RiskAssessmentResponse:
         data = assessment.model_dump(by_alias=True)
@@ -506,17 +737,11 @@ class RiskAssessmentService:
             changes["asil"] = compute_asil(e, s, c)
         return changes
 
-    # ── Weighted controllability ──────────────────────────────────────────────
-
     @staticmethod
     def _compute_weighted_controllability(
         driver_c: Optional[str],
         traffic_c: Optional[str],
     ) -> Optional[str]:
-        """
-        Compute the ceiling of the 50/50 weighted average of two C values.
-        Returns None if either input is missing or invalid.
-        """
         if not driver_c or not traffic_c:
             return None
         dc = _C_MAP.get(driver_c)
@@ -524,8 +749,32 @@ class RiskAssessmentService:
         if dc is None or tc is None:
             return None
         weighted = math.ceil((dc + tc) / 2)
-        weighted = max(0, min(3, weighted))   # clamp to 0–3
+        weighted = max(0, min(3, weighted))
         return _C_INV[weighted]
+
+    def _resolve_controllability(
+        self,
+        ai_data:         dict,
+        automation_type: str,
+    ) -> Optional[str]:
+        """
+        Apply controllability rules based on automation type.
+        Shared by both ISO 26262 and SOTIF generation paths.
+        """
+        driver_c  = ai_data.get("driver_controllability")
+        traffic_c = ai_data.get("traffic_participant_controllability")
+
+        if automation_type in _WEIGHTED_CTRL_TYPES:
+            c = self._compute_weighted_controllability(driver_c, traffic_c)
+            if c is None:
+                c = ai_data.get("controllability")
+            logger.info(f"[CTRL] Weighted avg: driver={driver_c}, traffic={traffic_c} → {c}")
+        elif automation_type in ("driver_not_in_vehicle_autonomous", "driver_not_in_car_autonomous"):
+            c = traffic_c or ai_data.get("controllability")
+        else:
+            c = driver_c or ai_data.get("controllability")
+
+        return c
 
     # ── Comments ──────────────────────────────────────────────────────────────
 
@@ -633,9 +882,9 @@ class RiskAssessmentService:
         if renumber_remap:
             await self.repo.bulk_remap_safety_goals(hara_study_id, renumber_remap)
 
-    # ── Pass 1: single pair generation ───────────────────────────────────────
+    # ── Pass 1: ISO 26262 single-pair generation ──────────────────────────────
 
-    async def _generate_single(
+    async def _generate_single_iso26262(
         self,
         hara_study_id:        str,
         hazard_id:            str,
@@ -653,15 +902,14 @@ class RiskAssessmentService:
     ) -> RiskAssessmentResponse:
         client = get_anthropic_client()
 
-        # ── RAG context retrieval ─────────────────────────────────────────────
         rag_context, rag_chunks = await _fetch_rag_context(
             hazard_name=hazard_name,
             hazard_description=hazard_description,
             scenario_description=scenario_description,
+            standard="iso26262",
         )
 
         vehicle_type = vehicle_info.get("vehicle_type", "") or ""
-
         prompt = _build_user_prompt(
             hazard_id, hazard_name, hazard_description,
             scenario_description, exposure, exposure_rationale,
@@ -681,109 +929,201 @@ class RiskAssessmentService:
         )
 
         raw = message.content[0].text.strip()
-
         try:
             ai_data = _extract_json(raw)
         except (ValueError, json.JSONDecodeError) as exc:
-            raise ValueError(
-                f"Malformed JSON for hazard {hazard_id}/{scenario_id}: {raw[:120]}"
-            ) from exc
+            raise ValueError(f"Malformed JSON for {hazard_id}/{scenario_id}: {raw[:120]}") from exc
 
-        # ── Not applicable ────────────────────────────────────────────────────
         if ai_data.get("not_applicable"):
-            logger.info(f"ℹ️ Pair {hazard_id}/{scenario_id} marked N/A: {ai_data.get('not_applicable_reason')}")
+            logger.info(f"ℹ️ Pair {hazard_id}/{scenario_id} N/A: {ai_data.get('not_applicable_reason')}")
             changes = {
-                "exposure":                  exposure,
-                "exposure_rationale":        exposure_rationale,
-                "not_applicable":            True,
-                "not_applicable_reason":     ai_data.get("not_applicable_reason"),
-                "hazardous_event":           None,
-                "severity":                  None,
-                "severity_rationale":        None,
-                "controllability":           None,
-                "controllability_rationale": None,
-                "asil":                      None,
-                "safety_goal":               None,
-                "safety_goal_id":            None,
-                "safe_state":                None,
-                "is_generated":              True,
-                "status":                    "in_progress",
-                "rag_chunks":                rag_chunks if rag_chunks else None,
+                "exposure": exposure, "exposure_rationale": exposure_rationale,
+                "not_applicable": True,
+                "not_applicable_reason": ai_data.get("not_applicable_reason"),
+                "hazardous_event": None, "severity": None, "severity_rationale": None,
+                "controllability": None, "controllability_rationale": None,
+                "asil": None, "unreasonable_risk": None,
+                "safety_goal": None, "safety_goal_id": None, "safe_state": None,
+                "is_generated": True, "status": "in_progress",
+                "rag_chunks": rag_chunks if rag_chunks else None,
             }
             if existing:
-                updated = await self.repo.update_fields(str(existing.id), changes)
-                return self._to_response(updated)
-            else:
-                created = await self.repo.create(RiskAssessmentCreate(
-                    hara_study_id=hara_study_id, hazard_id=hazard_id,
-                    scenario_id=scenario_id, **changes,
-                ))
-                return self._to_response(created)
+                return self._to_response(await self.repo.update_fields(str(existing.id), changes))
+            return self._to_response(await self.repo.create(RiskAssessmentCreate(
+                hara_study_id=hara_study_id, hazard_id=hazard_id, scenario_id=scenario_id, **changes,
+            )))
 
-        # ── Normal assessment ─────────────────────────────────────────────────
         s = ai_data.get("severity")
+        c = self._resolve_controllability(ai_data, automation_type)
 
-        # ── Controllability — weighted average for driver_in_vehicle_autonomous ─
-        driver_c  = ai_data.get("driver_controllability")
-        traffic_c = ai_data.get("traffic_participant_controllability")
-
-        if automation_type in _WEIGHTED_CTRL_TYPES:
-            # Server-side weighted average — ceiling of 50/50
-            c = self._compute_weighted_controllability(driver_c, traffic_c)
-            if c is None:
-                # Fallback to Claude's single value if sub-values missing
-                c = ai_data.get("controllability")
-            logger.info(
-                f"[CTRL] Weighted avg for {hazard_id}/{scenario_id}: "
-                f"driver={driver_c}, traffic={traffic_c} → {c}"
-            )
-        elif automation_type in ("driver_not_in_vehicle_autonomous", "driver_not_in_car_autonomous"):
-            # No driver — use traffic participant controllability
-            c = traffic_c or ai_data.get("controllability")
-        else:
-            # Standard: use driver controllability
-            c = driver_c or ai_data.get("controllability")
-
-        # ── ASIL — always server-side ─────────────────────────────────────────
         asil: Optional[str] = compute_asil(exposure, s, c) if (s and c) else None
-
-        # ── QM enforcement ────────────────────────────────────────────────────
-        # ASILLevel is a Literal not an Enum — compare against the string "QM"
         is_qm = (asil is None or asil == "QM")
         sg_id = f"SG-{safety_goal_sequence:03d}" if not is_qm else None
 
         changes = {
-            "exposure":                  exposure,
-            "exposure_rationale":        exposure_rationale,
-            "not_applicable":            False,
-            "not_applicable_reason":     None,
-            "hazardous_event":           ai_data.get("hazardous_event"),
-            "severity":                  s,
-            "severity_rationale":        ai_data.get("severity_rationale"),
-            "controllability":           c,
+            "exposure": exposure, "exposure_rationale": exposure_rationale,
+            "not_applicable": False, "not_applicable_reason": None,
+            "hazardous_event": ai_data.get("hazardous_event"),
+            "severity": s, "severity_rationale": ai_data.get("severity_rationale"),
+            "controllability": c,
             "controllability_rationale": ai_data.get("controllability_rationale"),
-            "asil":                      asil,
-            "safety_goal":               None if is_qm else ai_data.get("safety_goal"),
-            "safety_goal_id":            None if is_qm else sg_id,
-            "safe_state":                None if is_qm else ai_data.get("safe_state"),
-            "is_generated":              True,
-            "status":                    "in_progress",
-            "rag_chunks":                rag_chunks if rag_chunks else None,
+            "asil": asil,
+            "unreasonable_risk": None,
+            "safety_goal":    None if is_qm else ai_data.get("safety_goal"),
+            "safety_goal_id": None if is_qm else sg_id,
+            "safe_state":     None if is_qm else ai_data.get("safe_state"),
+            "is_generated": True, "status": "in_progress",
+            "rag_chunks": rag_chunks if rag_chunks else None,
         }
 
         if existing:
-            updated = await self.repo.update_fields(str(existing.id), changes)
-            return self._to_response(updated)
-        else:
-            created = await self.repo.create(RiskAssessmentCreate(
-                hara_study_id=hara_study_id, hazard_id=hazard_id,
-                scenario_id=scenario_id, **changes,
-            ))
-            return self._to_response(created)
+            return self._to_response(await self.repo.update_fields(str(existing.id), changes))
+        return self._to_response(await self.repo.create(RiskAssessmentCreate(
+            hara_study_id=hara_study_id, hazard_id=hazard_id, scenario_id=scenario_id, **changes,
+        )))
+
+    # ── Pass 1: SOTIF single-pair generation ──────────────────────────────────
+
+    async def _generate_single_sotif(
+        self,
+        hara_study_id:            str,
+        hazard_id:                str,
+        hazard_name:              str,
+        hazard_description:       str,
+        scenario_id:              str,
+        scenario_description:     str,
+        exposure:                 ExposureLevel,
+        exposure_rationale:       str,
+        safety_goal_sequence:     int,
+        vehicle_info:             dict,
+        automation_type:          str,
+        assumptions:              list[str],
+        existing,
+        function_guideword_links: list,
+    ) -> RiskAssessmentResponse:
+        client = get_anthropic_client()
+
+        rag_context, rag_chunks = await _fetch_rag_context(
+            hazard_name=hazard_name,
+            hazard_description=hazard_description,
+            scenario_description=scenario_description,
+            standard="iso21448",
+        )
+
+        vehicle_type = vehicle_info.get("vehicle_type", "") or ""
+        prompt = _build_sotif_user_prompt(
+            hazard_id, hazard_name, hazard_description,
+            scenario_description, exposure, exposure_rationale,
+            vehicle_info, automation_type, assumptions,
+            function_guideword_links or [],
+            vehicle_type=vehicle_type,
+            rag_context=rag_context,
+        )
+
+        message = await client.messages.create(
+            model="claude-sonnet-4-20250514", max_tokens=1024,
+            system=[{
+                "type": "text",
+                "text": _SOTIF_SYSTEM_PROMPT,
+                "cache_control": {"type": "ephemeral"},
+            }],
+            messages=[{"role": "user", "content": prompt}],
+        )
+
+        raw = message.content[0].text.strip()
+        try:
+            ai_data = _extract_json(raw)
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Malformed JSON for {hazard_id}/{scenario_id}: {raw[:120]}") from exc
+
+        if ai_data.get("not_applicable"):
+            logger.info(f"ℹ️ SOTIF pair {hazard_id}/{scenario_id} N/A: {ai_data.get('not_applicable_reason')}")
+            changes = {
+                "exposure": exposure, "exposure_rationale": exposure_rationale,
+                "not_applicable": True,
+                "not_applicable_reason": ai_data.get("not_applicable_reason"),
+                "hazardous_event": None, "severity": None, "severity_rationale": None,
+                "controllability": None, "controllability_rationale": None,
+                "asil": None, "unreasonable_risk": None,
+                "safety_goal": None, "safety_goal_id": None, "safe_state": None,
+                "is_generated": True, "status": "in_progress",
+                "rag_chunks": rag_chunks if rag_chunks else None,
+            }
+            if existing:
+                return self._to_response(await self.repo.update_fields(str(existing.id), changes))
+            return self._to_response(await self.repo.create(RiskAssessmentCreate(
+                hara_study_id=hara_study_id, hazard_id=hazard_id, scenario_id=scenario_id, **changes,
+            )))
+
+        s = ai_data.get("severity")
+        c = self._resolve_controllability(ai_data, automation_type)
+
+        unreasonable_risk     = compute_unreasonable_risk(s, c)
+        has_unreasonable_risk = unreasonable_risk is True
+        sg_id = f"SG-{safety_goal_sequence:03d}" if has_unreasonable_risk else None
+
+        changes = {
+            "exposure": exposure, "exposure_rationale": exposure_rationale,
+            "not_applicable": False, "not_applicable_reason": None,
+            "hazardous_event": ai_data.get("hazardous_event"),
+            "severity": s, "severity_rationale": ai_data.get("severity_rationale"),
+            "controllability": c,
+            "controllability_rationale": ai_data.get("controllability_rationale"),
+            "asil":             None,
+            "unreasonable_risk": unreasonable_risk,
+            "safety_goal":    None if not has_unreasonable_risk else ai_data.get("safety_goal"),
+            "safety_goal_id": None if not has_unreasonable_risk else sg_id,
+            "safe_state":     None if not has_unreasonable_risk else ai_data.get("safe_state"),
+            "is_generated": True, "status": "in_progress",
+            "rag_chunks": rag_chunks if rag_chunks else None,
+        }
+
+        if existing:
+            return self._to_response(await self.repo.update_fields(str(existing.id), changes))
+        return self._to_response(await self.repo.create(RiskAssessmentCreate(
+            hara_study_id=hara_study_id, hazard_id=hazard_id, scenario_id=scenario_id, **changes,
+        )))
+
+    # ── Dispatcher ────────────────────────────────────────────────────────────
+
+    async def _generate_single(
+        self,
+        hara_study_id:            str,
+        hazard_id:                str,
+        hazard_name:              str,
+        hazard_description:       str,
+        scenario_id:              str,
+        scenario_description:     str,
+        exposure:                 ExposureLevel,
+        exposure_rationale:       str,
+        safety_goal_sequence:     int,
+        vehicle_info:             dict,
+        automation_type:          str,
+        assumptions:              list[str],
+        existing,
+        function_guideword_links: list = None,
+        study_type:               str  = "iso26262",
+    ) -> RiskAssessmentResponse:
+        if study_type == "sotif":
+            return await self._generate_single_sotif(
+                hara_study_id, hazard_id, hazard_name, hazard_description,
+                scenario_id, scenario_description, exposure, exposure_rationale,
+                safety_goal_sequence, vehicle_info, automation_type, assumptions,
+                existing, function_guideword_links or [],
+            )
+        return await self._generate_single_iso26262(
+            hara_study_id, hazard_id, hazard_name, hazard_description,
+            scenario_id, scenario_description, exposure, exposure_rationale,
+            safety_goal_sequence, vehicle_info, automation_type, assumptions,
+            existing,
+        )
 
     # ── Generate all (two-pass, batched) ──────────────────────────────────────
 
     async def generate_all(self, hara_study_id: str, force: bool = False) -> GenerateAllResponse:
+        hara_study_doc = await self.hara_studies_col.find_one({"_id": ObjectId(hara_study_id)})
+        study_type = hara_study_doc.get("study_type", "iso26262") if hara_study_doc else "iso26262"
+        logger.info(f"[GENERATE] study_type={study_type} for hara_study_id={hara_study_id}")
 
         hazard_docs = await self.hazards_col.find(
             {"hara_study_id": hara_study_id}
@@ -838,6 +1178,7 @@ class RiskAssessmentService:
             mongo_id     = str(hazard["_id"])
             scenario_ids = hazard_to_scenarios.get(mongo_id, [])
             hid          = hazard.get("hazard_id") or mongo_id
+            fgl          = hazard.get("function_guideword_links", [])
 
             for sid in scenario_ids:
                 scenario = scenario_map.get(sid)
@@ -853,7 +1194,6 @@ class RiskAssessmentService:
                     continue
 
                 existing = existing_map.get(f"{hid}:{sid}")
-
                 if existing and existing.is_generated and not force:
                     skipped += 1
                     continue
@@ -872,6 +1212,8 @@ class RiskAssessmentService:
                     automation_type,
                     assumptions,
                     existing,
+                    fgl,
+                    study_type,
                 ))
                 sg_counter += 1
 
@@ -894,7 +1236,7 @@ class RiskAssessmentService:
 
         raw_results = []
         for batch_start in range(0, len(tasks), _GENERATION_BATCH_SIZE):
-            batch = tasks[batch_start: batch_start + _GENERATION_BATCH_SIZE]
+            batch         = tasks[batch_start: batch_start + _GENERATION_BATCH_SIZE]
             batch_results = await asyncio.gather(*[_safe_generate(t) for t in batch])
             raw_results.extend(batch_results)
             print(f"🔍 Batch {batch_start // _GENERATION_BATCH_SIZE + 1} complete "
@@ -952,12 +1294,31 @@ class RiskAssessmentService:
             if k in data.model_fields_set
         }
 
-        # Only assign a new SG ID when safety_goal is being set to an actual value
-        if "safety_goal" in changes and changes.get("safety_goal") and not changes.get("safety_goal_id"):
-            next_seq = await self.repo.get_next_safety_goal_sequence(existing.hara_study_id)
-            changes["safety_goal_id"] = f"SG-{next_seq:03d}"
+        hara_study_doc = await self.hara_studies_col.find_one(
+            {"_id": ObjectId(existing.hara_study_id)}
+        )
+        study_type = hara_study_doc.get("study_type", "iso26262") if hara_study_doc else "iso26262"
 
-        changes = self._recompute_asil(changes, existing)
+        if study_type == "sotif":
+            s = changes.get("severity")        or existing.severity
+            c = changes.get("controllability") or existing.controllability
+            if s is not None and c is not None:
+                changes["unreasonable_risk"] = compute_unreasonable_risk(s, c)
+                has_risk = changes["unreasonable_risk"] is True
+                if not has_risk and "safety_goal" not in changes:
+                    changes["safety_goal"]    = None
+                    changes["safety_goal_id"] = None
+                    changes["safe_state"]     = None
+            if "safety_goal" in changes and changes.get("safety_goal") and not changes.get("safety_goal_id"):
+                next_seq = await self.repo.get_next_safety_goal_sequence(existing.hara_study_id)
+                changes["safety_goal_id"] = f"SG-{next_seq:03d}"
+
+        else:
+            if "safety_goal" in changes and changes.get("safety_goal") and not changes.get("safety_goal_id"):
+                next_seq = await self.repo.get_next_safety_goal_sequence(existing.hara_study_id)
+                changes["safety_goal_id"] = f"SG-{next_seq:03d}"
+            changes = self._recompute_asil(changes, existing)
+
         updated = await self.repo.update_fields(assessment_id, changes)
         return self._to_response(updated)
 

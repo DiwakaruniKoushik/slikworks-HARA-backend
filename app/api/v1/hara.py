@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from bson import ObjectId
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Optional, Literal
 from pydantic import BaseModel, Field
 
 from app.deps import get_db, get_mongo_user_id
@@ -16,28 +16,34 @@ router = APIRouter()
 # =============================================================================
 
 class HARACreate(BaseModel):
-    name: str = Field(..., min_length=1, max_length=200)
-    origin: Optional[str] = None  # "requirements" | None
+    name:       str                              = Field(..., min_length=1, max_length=200)
+    origin:     Optional[str]                   = None          # "requirements" | None
+    study_type: Literal["iso26262", "sotif"]    = "iso26262"    # NEW — defaults to ISO 26262
+
 
 class HARAUpdate(BaseModel):
     name:   Optional[str] = Field(None, min_length=1, max_length=200)
     status: Optional[str] = Field(None, pattern="^(draft|in_progress|in_review|completed)$")
 
+
 class HARAResponse(BaseModel):
-    id:        str
-    projectId: str
-    name:      str
-    status:    str
-    version:   int
-    createdAt: str
-    updatedAt: str
+    id:         str
+    projectId:  str
+    name:       str
+    status:     str
+    version:    int
+    studyType:  str          # NEW
+    createdAt:  str
+    updatedAt:  str
+
 
 class HARAListItem(BaseModel):
-    id:        str
-    name:      str
-    status:    str
-    version:   int
-    updatedAt: str
+    id:         str
+    name:       str
+    status:     str
+    version:    int
+    studyType:  str          # NEW
+    updatedAt:  str
 
 
 # =============================================================================
@@ -53,6 +59,7 @@ async def _get_user_email(mongo_user_id: str, db: AsyncIOMotorDatabase) -> str:
         pass
     return mongo_user_id
 
+
 def _hara_response(doc: dict) -> HARAResponse:
     return HARAResponse(
         id        = str(doc["_id"]),
@@ -60,6 +67,7 @@ def _hara_response(doc: dict) -> HARAResponse:
         name      = doc["name"],
         status    = doc.get("status", "draft"),
         version   = doc.get("version", 1),
+        studyType = doc.get("study_type", "iso26262"),   # backward-compat default
         createdAt = doc["created_at"],
         updatedAt = doc["updated_at"],
     )
@@ -81,14 +89,15 @@ async def create_hara_study(
 
     now = datetime.utcnow().isoformat()
     doc = {
-        "project_id":   project_id,
-        "name":         data.name,
-        "status":       "draft",
-        "version":      1,
-        "created_at":   now,
-        "updated_at":   now,
-        "created_by":   mongo_user_id,
-        "origin":       data.origin or "manual",
+        "project_id":  project_id,
+        "name":        data.name,
+        "status":      "draft",
+        "version":     1,
+        "study_type":  data.study_type,   # NEW — persisted on the document
+        "created_at":  now,
+        "updated_at":  now,
+        "created_by":  mongo_user_id,
+        "origin":      data.origin or "manual",
     }
 
     result  = await db.hara_studies.insert_one(doc)
@@ -100,8 +109,14 @@ async def create_hara_study(
     )
 
     return HARAResponse(
-        id=hara_id, projectId=project_id, name=data.name,
-        status="draft", version=1, createdAt=now, updatedAt=now,
+        id        = hara_id,
+        projectId = project_id,
+        name      = data.name,
+        status    = "draft",
+        version   = 1,
+        studyType = data.study_type,
+        createdAt = now,
+        updatedAt = now,
     )
 
 
@@ -114,7 +129,6 @@ async def list_hara_studies(
     if not await db.projects.find_one({"_id": ObjectId(project_id)}):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
 
-    # cursor = db.hara_studies.find({"project_id": project_id}).sort("updated_at", -1)
     cursor = db.hara_studies.find({
         "project_id": project_id,
         "$or": [
@@ -123,13 +137,14 @@ async def list_hara_studies(
             {"origin": "manual"},
         ],
     }).sort("updated_at", -1)
-    
+
     return [
         HARAListItem(
             id        = str(doc["_id"]),
             name      = doc["name"],
             status    = doc.get("status", "draft"),
             version   = doc.get("version", 1),
+            studyType = doc.get("study_type", "iso26262"),   # backward-compat default
             updatedAt = doc["updated_at"],
         )
         async for doc in cursor
@@ -146,76 +161,43 @@ async def get_hara_study(
     if not hara:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="HARA study not found")
 
-    # arch_cursor = db.hara_architectures.find({"hara_study_id": hara_id}).sort("uploaded_at", -1)
-    # diagrams = [
-    #     {
-    #         "id":          str(a["_id"]),
-    #         "projectId":   a["project_id"],
-    #         "haraStudyId": a["hara_study_id"],
-    #         "filename":    a["filename"],
-    #         "fileType":    a["file_type"],
-    #         "fileSize":    a["file_size"],
-    #         "uploadedBy":  a["uploaded_by"],
-    #         "isVisible":   a.get("is_visible", False),
-    #         "uploadedAt":  a["uploaded_at"],
-    #         "updatedAt":   a.get("updated_at", a["uploaded_at"]),
-    #     }
-    #     async for a in arch_cursor
-    # ]
-
-    # if len(diagrams) > 1:
-    #     for old in diagrams[1:]:
-    #         await db.hara_architectures.delete_one({"_id": ObjectId(old["id"])})
-    #     diagrams = [diagrams[0]]
-
-    # return {
-    #     "id":        str(hara["_id"]),
-    #     "projectId": hara["project_id"],
-    #     "name":      hara["name"],
-    #     "architecture": {
-    #         "diagrams":         diagrams,
-    #         "visibleDiagramId": diagrams[0]["id"] if diagrams else None,
-    #     },
-    #     "status":    hara.get("status", "draft"),
-    #     "version":   hara.get("version", 1),
-    #     "createdAt": hara["created_at"],
-    #     "updatedAt": hara["updated_at"],
-    # }
-    
     vehicle_info_doc = await db.hara_vehicle_info.find_one({"hara_study_id": hara_id})
     vehicle_info = None
     if vehicle_info_doc:
         vehicle_info_doc["id"] = str(vehicle_info_doc.pop("_id"))
         assumptions = vehicle_info_doc.get("assumptions") or []
         vehicle_info = {
-        "id":               vehicle_info_doc["id"],
-        "haraStudyId":      vehicle_info_doc.get("hara_study_id"),
-        "vehicleType":      vehicle_info_doc.get("vehicle_type"),
-        "automationType":   vehicle_info_doc.get("automation_type"),
-        "maxAcceleration":  vehicle_info_doc.get("max_acceleration"),
-        "maxDeceleration":  vehicle_info_doc.get("max_deceleration"),
-        "maxSpeed":         vehicle_info_doc.get("max_speed"),
-        "steeringCapability": {
-            "velocityMs":       vehicle_info_doc.get("steering_capability", {}).get("velocity_ms"),
-            "steeringAngleDeg": vehicle_info_doc.get("steering_capability", {}).get("steering_angle_deg"),
-        } if vehicle_info_doc.get("steering_capability") else None,
-        "assumptions": [
-            {
-                "assumptionId": a.get("assumption_id", ""),
-                "description":  a.get("description", ""),
-                "createdAt":    a.get("created_at").isoformat() if hasattr(a.get("created_at"), "isoformat") else str(a.get("created_at", "")),
-            }
-            for a in assumptions
-        ],
-        "updatedBy":  vehicle_info_doc.get("updated_by"),
-        "createdAt":  vehicle_info_doc.get("created_at"),
-        "updatedAt":  vehicle_info_doc.get("updated_at"),
+            "id":               vehicle_info_doc["id"],
+            "haraStudyId":      vehicle_info_doc.get("hara_study_id"),
+            "vehicleType":      vehicle_info_doc.get("vehicle_type"),
+            "automationType":   vehicle_info_doc.get("automation_type"),
+            "maxAcceleration":  vehicle_info_doc.get("max_acceleration"),
+            "maxDeceleration":  vehicle_info_doc.get("max_deceleration"),
+            "maxSpeed":         vehicle_info_doc.get("max_speed"),
+            "steeringCapability": {
+                "velocityMs":       vehicle_info_doc.get("steering_capability", {}).get("velocity_ms"),
+                "steeringAngleDeg": vehicle_info_doc.get("steering_capability", {}).get("steering_angle_deg"),
+            } if vehicle_info_doc.get("steering_capability") else None,
+            "assumptions": [
+                {
+                    "assumptionId": a.get("assumption_id", ""),
+                    "description":  a.get("description", ""),
+                    "createdAt":    a.get("created_at").isoformat()
+                                    if hasattr(a.get("created_at"), "isoformat")
+                                    else str(a.get("created_at", "")),
+                }
+                for a in assumptions
+            ],
+            "updatedBy":  vehicle_info_doc.get("updated_by"),
+            "createdAt":  vehicle_info_doc.get("created_at"),
+            "updatedAt":  vehicle_info_doc.get("updated_at"),
         }
 
     return {
         "id":          str(hara["_id"]),
         "projectId":   hara["project_id"],
         "name":        hara["name"],
+        "studyType":   hara.get("study_type", "iso26262"),   # NEW — always returned
         "vehicleInfo": vehicle_info,
         "status":      hara.get("status", "draft"),
         "version":     hara.get("version", 1),
@@ -255,10 +237,9 @@ async def delete_hara_study(
     project_id = hara["project_id"]
     user_email = await _get_user_email(mongo_user_id, db)
 
-    # await db.hara_architectures.delete_many({"hara_study_id": hara_id})
     await db.hara_vehicle_info.delete_many({"hara_study_id": hara_id})
-    await db.hara_operating_scenarios.delete_many({"hara_study_id": hara_id})  # ← add
-    await db.hara_hazards.delete_many({"hara_study_id": hara_id})              # ← add
+    await db.hara_operating_scenarios.delete_many({"hara_study_id": hara_id})
+    await db.hara_hazards.delete_many({"hara_study_id": hara_id})
     await db.hara_studies.delete_one({"_id": ObjectId(hara_id)})
     await db.hara_mappings.delete_many({"hara_study_id": hara_id})
 

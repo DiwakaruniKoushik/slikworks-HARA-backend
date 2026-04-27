@@ -40,7 +40,7 @@ ASILLevel            = Literal["QM", "ASIL A", "ASIL B", "ASIL C", "ASIL D"]
 AssessmentStatus     = Literal["in_progress", "in_review", "completed"]
 
 
-# ── ASIL computation ──────────────────────────────────────────────────────────
+# ── ASIL computation (ISO 26262 only) ────────────────────────────────────────
 
 _E_MAP = {"E0": 0, "E1": 1, "E2": 2, "E3": 3, "E4": 4}
 _S_MAP = {"S0": 0, "S1": 1, "S2": 2, "S3": 3}
@@ -66,6 +66,22 @@ def compute_asil(
     if total == 7:
         return "ASIL A"
     return "QM"
+
+
+# ── Unreasonable risk computation (SOTIF / ISO 21448 only) ───────────────────
+
+def compute_unreasonable_risk(
+    severity: Optional[SeverityLevel],
+    controllability: Optional[ControllabilityLevel],
+) -> Optional[bool]:
+    """
+    ISO 21448 unreasonable risk determination.
+    Unreasonable risk = severity > S0 AND controllability > C0.
+    Returns None if either input is missing.
+    """
+    if severity is None or controllability is None:
+        return None
+    return severity != "S0" and controllability != "C0"
 
 
 # ── Comment models ────────────────────────────────────────────────────────────
@@ -112,7 +128,11 @@ class RiskAssessmentBase(BaseModel):
     severity_rationale:         Optional[str]                  = None
     controllability:            Optional[ControllabilityLevel] = None
     controllability_rationale:  Optional[str]                  = None
+    # ISO 26262 fields
     asil:                       Optional[ASILLevel]            = None
+    # SOTIF (ISO 21448) fields — always None for ISO 26262 studies
+    unreasonable_risk:          Optional[bool]                 = None
+    acceptance_criteria:        Optional[str]                  = None   # SOTIF only
     safety_goal:                Optional[str]                  = None
     safety_goal_id:             Optional[str]                  = None
     safe_state:                 Optional[str]                  = None
@@ -120,11 +140,13 @@ class RiskAssessmentBase(BaseModel):
     not_applicable:             Optional[bool]                 = None
     not_applicable_reason:      Optional[str]                  = None
     status:                     Optional[AssessmentStatus]     = None
-    # temporary addition. Remove before production
-    rag_chunks:                 Optional[List[dict]]           = None         
+    # temporary — remove before production
+    rag_chunks:                 Optional[List[dict]]           = None
+
 
 class RiskAssessmentCreate(RiskAssessmentBase):
     pass
+
 
 class RiskAssessmentUpdate(BaseModel):
     """All fields optional — used for both AI writes and manual overrides."""
@@ -138,18 +160,25 @@ class RiskAssessmentUpdate(BaseModel):
     safety_goal:                Optional[str]                  = None
     safety_goal_id:             Optional[str]                  = None
     safe_state:                 Optional[str]                  = None
+    acceptance_criteria:        Optional[str]                  = None   # SOTIF only
     not_applicable:             Optional[bool]                 = None
     not_applicable_reason:      Optional[str]                  = None
     status:                     Optional[AssessmentStatus]     = None
-    # NOTE: asil intentionally excluded — always recomputed on save
+    # NOTE: asil and unreasonable_risk are intentionally excluded —
+    # always recomputed server-side on save, never accepted from client.
+
 
 class RiskAssessmentInDB(RiskAssessmentBase):
-    id:         Optional[PyObjectId] = Field(default=None, alias="_id")
-    comments:   List[RiskAssessmentCommentInDB] = Field(default_factory=list)
-    created_at: datetime = Field(default_factory=datetime.utcnow)
-    updated_at: datetime = Field(default_factory=datetime.utcnow)
-    rag_chunks: Optional[List[dict]] = None
-    
+    id:                Optional[PyObjectId]             = Field(default=None, alias="_id")
+    comments:          List[RiskAssessmentCommentInDB]  = Field(default_factory=list)
+    created_at:        datetime                         = Field(default_factory=datetime.utcnow)
+    updated_at:        datetime                         = Field(default_factory=datetime.utcnow)
+    # Explicitly re-declared so Pydantic doesn't raise "Field required"
+    # for older documents that predate these columns.
+    rag_chunks:          Optional[List[dict]] = None
+    unreasonable_risk:   Optional[bool]       = None
+    acceptance_criteria: Optional[str]        = None
+
     @model_validator(mode="before")
     @classmethod
     def coerce_comments(cls, values):
@@ -174,6 +203,7 @@ class RiskAssessmentInDB(RiskAssessmentBase):
         },
     )
 
+
 class RiskAssessmentResponse(BaseModel):
     id:                         str
     hara_study_id:              str
@@ -187,6 +217,8 @@ class RiskAssessmentResponse(BaseModel):
     controllability:            Optional[ControllabilityLevel] = None
     controllability_rationale:  Optional[str]                  = None
     asil:                       Optional[ASILLevel]            = None
+    unreasonable_risk:          Optional[bool]                 = None   # SOTIF only
+    acceptance_criteria:        Optional[str]                  = None   # SOTIF only
     safety_goal:                Optional[str]                  = None
     safety_goal_id:             Optional[str]                  = None
     safe_state:                 Optional[str]                  = None
@@ -197,7 +229,7 @@ class RiskAssessmentResponse(BaseModel):
     not_applicable:             Optional[bool]                 = None
     not_applicable_reason:      Optional[str]                  = None
     status:                     Optional[AssessmentStatus]     = None
-    # temporary addition: Remove before production
+    # temporary — remove before production
     rag_chunks:                 Optional[List[dict]]           = None
 
     model_config = ConfigDict(
@@ -239,7 +271,6 @@ class PropagateSafeStateResponse(BaseModel):
 # ── Safety goal text propagation ──────────────────────────────────────────────
 
 class PropagateGoalTextRequest(BaseModel):
-    """Propagates an edited safety goal text to all assessments sharing the goal ID."""
     new_text:   str = Field(..., alias="newText")
     updated_by: str = Field(..., alias="updatedBy")
     project_id: str = Field(..., alias="projectId")
