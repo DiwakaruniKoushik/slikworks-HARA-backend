@@ -48,6 +48,7 @@ def _to_response(doc) -> HaraMappingResponse:
         hara_study_id=doc.hara_study_id,
         hazard_id=doc.hazard_id,
         operating_scenario_ids=doc.operating_scenario_ids,
+        rationale_map=doc.rationale_map if hasattr(doc, "rationale_map") else {},
         updated_by=doc.updated_by,
         created_at=doc.created_at,
         updated_at=doc.updated_at,
@@ -389,7 +390,7 @@ Return ONLY a valid JSON array — no markdown, no explanation, no preamble:
     "scenario_id": "<exact id string provided>",
     "recommended": <true|false>,
     "confidence": "<high|medium|low>",
-    "rationale": "<two sentences per relevant function: which function, what insufficiency mode, what triggering condition in this scenario>"
+    "rationale": "<3 sentences per relevant function: (1) [GUIDEWORD] [action] of the [Function] function — what that physically means as an insufficiency. (2) This scenario involves [conditions] that create the triggering context for that insufficiency. (3) The resulting hazardous outcome. Example: 'LATE activation of the AEB function means braking response is delayed beyond the critical response window. Freeway exit scenarios involve sudden deceleration and merging conflicts that demand rapid braking. A delayed response here can result in a rear-end collision with slower or stopped traffic during the exit maneuver.'>"
   }
 ]
 
@@ -430,7 +431,10 @@ def _build_sotif_mapping_prompt(
         )
     lines.append(
         "\nFor each scenario, reason per function whether its insufficiency "
-        "could be triggered by conditions here and lead to the hazard."
+"could be triggered by conditions here and lead to the hazard. "
+"Structure each rationale as 3 sentences: (1) GUIDEWORD + function + what the insufficiency physically means. "
+"(2) What conditions in this scenario trigger that insufficiency. "
+"(3) The resulting hazardous outcome."
     )
     return "\n".join(lines)
 
