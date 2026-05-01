@@ -494,6 +494,50 @@ class AcceptanceCriteriaService:
         )
         return await self._format(assessment_id)
 
+    
+    async def update_alpha(
+        self,
+        assessment_id: str,
+        hara_study_id: str,
+        new_alpha:     float,
+    ) -> dict:
+        """
+        Update statistical confidence α and recompute T.
+        Marks statement_stale=True. Y and B are unchanged.
+        new_alpha must be between 0 and 1 exclusive.
+        """
+        await self._validate_sotif(hara_study_id)
+ 
+        if not (0 < new_alpha < 1):
+            raise HTTPException(
+                status_code=422,
+                detail="Alpha must be between 0 and 1 exclusive (e.g. 0.95 for 95%)",
+            )
+ 
+        assessment  = await self._get_assessment(assessment_id)
+        existing_ac = assessment.get("ac") or {}
+        b_km        = existing_ac.get("B_km")
+        y           = existing_ac.get("Y")
+ 
+        if not b_km or not y:
+            raise HTTPException(status_code=422, detail="No AC data yet — generate AC first")
+ 
+        import math
+        t = round(-math.log(1 - new_alpha) / (1.0 / (b_km * y)))
+ 
+        await self.ra_col.update_one(
+            {"_id": ObjectId(assessment_id)},
+            {"$set": {
+                "ac": {
+                    **existing_ac,
+                    "alpha":           new_alpha,
+                    "T_km":            t,
+                    "statement_stale": True,
+                },
+                "updated_at": datetime.utcnow(),
+            }},
+        )
+        return await self._format(assessment_id)
     # ── Public: regenerate statement only ─────────────────────────────────────
 
     async def regenerate_statement(

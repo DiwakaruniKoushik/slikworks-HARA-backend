@@ -52,6 +52,12 @@ class RegenerateStatementRequest(BaseModel):
     project_id:   str = Field(..., alias="projectId")
     requested_by: str = Field(..., alias="requestedBy")
     model_config  = ConfigDict(populate_by_name=True)
+    
+class UpdateAlphaRequest(BaseModel):
+    project_id:  str   = Field(..., alias="projectId")
+    updated_by:  str   = Field(..., alias="updatedBy")
+    alpha:       float = Field(..., gt=0, lt=1, alias="alpha")  # e.g. 0.95
+    model_config = ConfigDict(populate_by_name=True)
 
 
 # =============================================================================
@@ -210,6 +216,31 @@ async def update_ac_y(
         metadata    = {"changeType": "ac_y_updated", "assessmentId": assessment_id},
     )
     return result
+
+
+@hara_router.patch(
+    "/{hara_study_id}/risk-assessments/{assessment_id}/ac-alpha",
+    summary="Update confidence α (recomputes T, marks statement stale)",
+    status_code=status.HTTP_200_OK,
+)
+async def update_ac_alpha(
+    hara_study_id: str,
+    assessment_id: str,
+    data:          UpdateAlphaRequest,
+    db:            AsyncIOMotorDatabase = Depends(get_db),
+):
+    svc    = AcceptanceCriteriaService(db)
+    result = await svc.update_alpha(assessment_id, hara_study_id, data.alpha)
+ 
+    await trigger_hara_update_webhook(
+        project_id  = data.project_id,
+        user_email  = data.updated_by,
+        update_type = "acceptance_criteria",
+        hara_id     = hara_study_id,
+        metadata    = {"changeType": "ac_alpha_updated", "assessmentId": assessment_id},
+    )
+    return result
+
 
 
 # =============================================================================
