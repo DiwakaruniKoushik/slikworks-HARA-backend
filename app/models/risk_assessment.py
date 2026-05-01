@@ -132,7 +132,6 @@ class RiskAssessmentBase(BaseModel):
     asil:                       Optional[ASILLevel]            = None
     # SOTIF (ISO 21448) fields — always None for ISO 26262 studies
     unreasonable_risk:          Optional[bool]                 = None
-    acceptance_criteria:        Optional[str]                  = None   # SOTIF only
     safety_goal:                Optional[str]                  = None
     safety_goal_id:             Optional[str]                  = None
     safe_state:                 Optional[str]                  = None
@@ -142,8 +141,11 @@ class RiskAssessmentBase(BaseModel):
     status:                     Optional[AssessmentStatus]     = None
     # temporary — remove before production
     rag_chunks:                 Optional[List[dict]]           = None
-
-
+    crash_type:                 Optional[str]                  = None
+    crash_type_ai_suggested:    bool                           = False
+    ac:                         Optional[dict]                 = None
+  
+ 
 class RiskAssessmentCreate(RiskAssessmentBase):
     pass
 
@@ -160,7 +162,6 @@ class RiskAssessmentUpdate(BaseModel):
     safety_goal:                Optional[str]                  = None
     safety_goal_id:             Optional[str]                  = None
     safe_state:                 Optional[str]                  = None
-    acceptance_criteria:        Optional[str]                  = None   # SOTIF only
     not_applicable:             Optional[bool]                 = None
     not_applicable_reason:      Optional[str]                  = None
     status:                     Optional[AssessmentStatus]     = None
@@ -177,7 +178,9 @@ class RiskAssessmentInDB(RiskAssessmentBase):
     # for older documents that predate these columns.
     rag_chunks:          Optional[List[dict]] = None
     unreasonable_risk:   Optional[bool]       = None
-    acceptance_criteria: Optional[str]        = None
+    crash_type: Optional[str] = None
+    crash_type_ai_suggested: bool = False
+    ac: Optional[dict] = None 
 
     @model_validator(mode="before")
     @classmethod
@@ -218,7 +221,6 @@ class RiskAssessmentResponse(BaseModel):
     controllability_rationale:  Optional[str]                  = None
     asil:                       Optional[ASILLevel]            = None
     unreasonable_risk:          Optional[bool]                 = None   # SOTIF only
-    acceptance_criteria:        Optional[str]                  = None   # SOTIF only
     safety_goal:                Optional[str]                  = None
     safety_goal_id:             Optional[str]                  = None
     safe_state:                 Optional[str]                  = None
@@ -231,7 +233,11 @@ class RiskAssessmentResponse(BaseModel):
     status:                     Optional[AssessmentStatus]     = None
     # temporary — remove before production
     rag_chunks:                 Optional[List[dict]]           = None
-
+    crash_type:              Optional[str]  = None
+    crash_type_ai_suggested: bool           = False
+    ac:                      Optional[dict] = None
+ 
+    
     model_config = ConfigDict(
         from_attributes=True,
         alias_generator=lambda f: ''.join(

@@ -21,8 +21,8 @@ async def trigger_hara_update_webhook(
         "hazard_locked",
         "hazard_unlocked",
         "banner_dismissed",
+        "acceptance_criteria",
         "general",
-        # More will be added here
     ],
     hara_id: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None
