@@ -144,7 +144,8 @@ class RiskAssessmentBase(BaseModel):
     crash_type:                 Optional[str]                  = None
     crash_type_ai_suggested:    bool                           = False
     ac:                         Optional[dict]                 = None
-  
+    change_log:                 Optional[List[dict]]           = None
+    change_log_reviewed_at:     Optional[datetime]             = None
  
 class RiskAssessmentCreate(RiskAssessmentBase):
     pass
@@ -181,6 +182,8 @@ class RiskAssessmentInDB(RiskAssessmentBase):
     crash_type: Optional[str] = None
     crash_type_ai_suggested: bool = False
     ac: Optional[dict] = None 
+    change_log: Optional[List[dict]] = None
+    change_log_reviewed_at:     Optional[datetime]             = None
 
     @model_validator(mode="before")
     @classmethod
@@ -234,8 +237,10 @@ class RiskAssessmentResponse(BaseModel):
     # temporary — remove before production
     rag_chunks:                 Optional[List[dict]]           = None
     crash_type:              Optional[str]  = None
+    change_log:                 Optional[List[dict]]           = None
     crash_type_ai_suggested: bool           = False
     ac:                      Optional[dict] = None
+    change_log_reviewed_at:     Optional[datetime]             = None
  
     
     model_config = ConfigDict(

@@ -10,11 +10,13 @@ S rating comes from assessment.severity directly.
 Formula chain (ISO 21448 Annex C):
     B  = M / A
     AH = 1 / (B × Y)
-    T  = −ln(1 − 0.95) / AH
+    T  = −ln(1 − α) / AH
 
 Y source: S0→2, S1→5, S2→10, S3→20. Engineer may override Y.
 Y_system (system-computed) is stored immutably for audit trail.
-Changing Y or crash_type sets statement_stale=True.
+
+Statement generation has been removed — AC is now purely formula-driven.
+AH and T are displayed directly as value boxes in the frontend.
 """
 
 import asyncio
@@ -31,7 +33,7 @@ from anthropic import AsyncAnthropic
 
 from app.config import settings
 from app.repos.statistics_repo import StatisticsRepository, SUPPORTED_HAZARD_CATEGORIES
-from app.services.rag_service import _fetch_rag_context
+from app.utils.change_tracker import build_change_entry, append_change_log
 
 logger = logging.getLogger(__name__)
 
@@ -40,8 +42,7 @@ _LN_1_MINUS_ALPHA = -math.log(1 - _ALPHA)
 
 _S_TO_Y: dict[str, int] = {"S0": 2, "S1": 5, "S2": 10, "S3": 20}
 
-_BATCH_SUGGEST = 10
-_BATCH_AC      = 5
+_BATCH_AC = 5
 
 _CRASH_TYPE_LABELS: dict[str, str] = {
     "rear_end":           "Rear-End",
@@ -77,25 +78,6 @@ Supported crash types:
 
 Select the single most likely primary crash type."""
 
-_AC_STATEMENT_SYSTEM_PROMPT = """You are an expert ISO 21448 SOTIF functional safety engineer
-writing formal acceptance criteria for a safety case document.
-
-Generate a single acceptance criterion statement using GAMAB framework language.
-
-Requirements:
-1. Explicitly reference the GAMAB framework by name
-2. State AH in both scientific notation AND plain language (e.g. 1 in 27,373,870 km)
-3. Reference the specific crash type and vehicle type
-4. State the severity rating as justification for safety margin Y
-5. State T as the required zero-incident validation effort at 95% statistical confidence
-6. State the criterion applies within the defined ODD only
-7. Professional, single paragraph, suitable for a safety case document
-
-Return ONLY a valid JSON object — no markdown, no explanation:
-{
-  "statement": "<full acceptance criterion statement as a single paragraph>"
-}"""
-
 
 def _extract_json(raw: str) -> dict:
     text = raw.strip()
@@ -113,9 +95,10 @@ def _extract_json(raw: str) -> dict:
     return json.loads(text[start: end + 1])
 
 
-def _compute_formula(b_km: int, y: int) -> tuple[float, int]:
+def _compute_formula(b_km: int, y: int, alpha: float = _ALPHA) -> tuple[float, int]:
+    """Returns (AH, T_km)."""
     ah = 1.0 / (b_km * y)
-    t  = round(_LN_1_MINUS_ALPHA / ah)
+    t  = round(-math.log(1 - alpha) / ah)
     return ah, t
 
 
@@ -128,8 +111,6 @@ def _ac_to_api(ac: dict) -> dict:
         "alpha":         ac.get("alpha", _ALPHA),
         "T_km":          ac.get("T_km"),
         "sRating":       ac.get("s_rating"),
-        "statement":     ac.get("statement"),
-        "statementStale": ac.get("statement_stale", False),
         "generatedAt":   ac.get("generated_at"),
     }
 
@@ -177,7 +158,7 @@ class AcceptanceCriteriaService:
         doc = await self.hazards_col.find_one({"hara_study_id": hara_study_id, "hazard_id": hazard_id})
         return (doc or {}).get("name", "")
 
-    # ── Crash type suggestion ─────────────────────────────────────────────────
+    # ── Crash type suggestion (still needs Claude) ────────────────────────────
 
     async def _suggest_crash_type(
         self,
@@ -215,76 +196,24 @@ class AcceptanceCriteriaService:
             logger.error(f"[AC] Crash type suggestion failed for {assessment['_id']}: {exc}")
             return None
 
-    # ── Statement generation ──────────────────────────────────────────────────
-
-    async def _generate_statement(
-        self,
-        client:          AsyncAnthropic,
-        hazardous_event: str,
-        hazard_name:     str,
-        vehicle_type:    str,
-        crash_type:      str,
-        s_rating:        str,
-        y:               int,
-        b_km:            int,
-        ah:              float,
-        t_km:            int,
-        rag_context:     str = "",
-    ) -> str:
-        label    = _CRASH_TYPE_LABELS.get(crash_type, crash_type)
-        ah_plain = f"1 in {round(1 / ah):,} km" if ah > 0 else "N/A"
-        rag_blk  = f"\n\nISO 21448 Reference Context:\n{rag_context}" if rag_context else ""
-
-        prompt = (
-            f"Hazardous Event: {hazardous_event}\n"
-            f"Hazard: {hazard_name or 'Not provided'}\n"
-            f"Vehicle Type: {vehicle_type}\n"
-            f"Crash Type: {label}\n"
-            f"Severity Rating: {s_rating} (justification for Y = {y}×)\n\n"
-            f"ISO 21448 Annex C Values:\n"
-            f"  B  = {b_km:,} km\n"
-            f"  Y  = {y}× (from {s_rating})\n"
-            f"  AH = {ah:.3e}/km  ({ah_plain})\n"
-            f"  α  = 95%\n"
-            f"  T  = {t_km:,} km"
-            f"{rag_blk}\n\n"
-            "Generate the formal GAMAB acceptance criterion statement."
-        )
-
-        try:
-            msg = await client.messages.create(
-                model       = "claude-sonnet-4-20250514",
-                max_tokens  = 512,
-                temperature = 0,
-                system      = [{"type": "text", "text": _AC_STATEMENT_SYSTEM_PROMPT,
-                                "cache_control": {"type": "ephemeral"}}],
-                messages    = [{"role": "user", "content": prompt}],
-            )
-            return _extract_json(msg.content[0].text).get("statement", "")
-        except Exception as exc:
-            logger.error(f"[AC] Statement generation failed: {exc}")
-            return ""
-
-    # ── Core: build ac subdoc ─────────────────────────────────────────────────
+    # ── Core: build ac subdoc (purely formula-based, no Claude statement) ─────
 
     async def _build_ac(
         self,
-        client:         AsyncAnthropic,
-        assessment:     dict,
-        vehicle_type:   str,
-        crash_type:     Optional[str] = None,
-        y_override:     Optional[int] = None,
-        statement_only: bool          = False,
+        assessment:   dict,
+        vehicle_type: str,
+        crash_type:   Optional[str] = None,
+        y_override:   Optional[int] = None,
+        alpha:        Optional[float] = None,
     ) -> Optional[dict]:
         """
         Builds the ac subdoc for one assessment.
-        statement_only=True reuses existing formula values, only reruns statement.
+        Purely formula-driven — no Claude call, no RAG, no statement generation.
         """
-        hazardous_event = (assessment.get("hazardous_event") or "").strip()
-        s_rating        = assessment.get("severity")
-        used_ct         = crash_type or assessment.get("crash_type")
+        s_rating = assessment.get("severity")
+        used_ct  = crash_type or assessment.get("crash_type")
 
-        if not hazardous_event or not s_rating or not used_ct:
+        if not s_rating or not used_ct:
             return None
         if s_rating not in _S_TO_Y:
             return None
@@ -292,66 +221,30 @@ class AcceptanceCriteriaService:
         existing_ac = assessment.get("ac") or {}
         y_system    = _S_TO_Y[s_rating]
 
-        if statement_only:
-            b_km = existing_ac.get("B_km")
-            y    = y_override if y_override is not None else existing_ac.get("Y", y_system)
-            if not b_km or not y:
-                return None
-            ah, t = _compute_formula(b_km, y)
-        else:
-            baseline = await self.stats_repo.get_baseline(vehicle_type, used_ct)
-            if not baseline or not baseline.get("b_km"):
-                logger.warning(f"[AC] No stats for {vehicle_type}/{used_ct}")
-                return None
-            b_km = baseline["b_km"]
-            y    = y_override if y_override is not None else existing_ac.get("Y", y_system)
-            ah, t = _compute_formula(b_km, y)
+        baseline = await self.stats_repo.get_baseline(vehicle_type, used_ct)
+        if not baseline or not baseline.get("b_km"):
+            logger.warning(f"[AC] No stats for {vehicle_type}/{used_ct}")
+            return None
 
-        hazard_name = await self._hazard_name(
-            assessment.get("hara_study_id", ""),
-            assessment.get("hazard_id", ""),
-        )
-
-        rag_context, _ = await _fetch_rag_context(
-            hazard_name        = hazard_name,
-            hazard_description = hazardous_event,
-            scenario_description = (
-                f"ISO 21448 SOTIF AC for "
-                f"{_CRASH_TYPE_LABELS.get(used_ct, used_ct)} — {vehicle_type}"
-            ),
-            standard = "iso21448",
-        )
-
-        statement = await self._generate_statement(
-            client          = client,
-            hazardous_event = hazardous_event,
-            hazard_name     = hazard_name,
-            vehicle_type    = vehicle_type,
-            crash_type      = used_ct,
-            s_rating        = s_rating,
-            y               = y,
-            b_km            = b_km,
-            ah              = ah,
-            t_km            = t,
-            rag_context     = rag_context,
-        )
+        b_km      = baseline["b_km"]
+        y         = y_override if y_override is not None else existing_ac.get("Y", y_system)
+        used_alpha = alpha if alpha is not None else existing_ac.get("alpha", _ALPHA)
+        ah, t     = _compute_formula(b_km, y, used_alpha)
 
         logger.info(
             f"[AC] {assessment.get('hazard_id')}/{assessment.get('scenario_id')} — "
-            f"crash={used_ct}, {s_rating}→Y={y}×, B={b_km:,}, T={t:,} km"
+            f"crash={used_ct}, {s_rating}→Y={y}×, B={b_km:,}, α={used_alpha}, T={t:,} km"
         )
 
         return {
-            "B_km":            b_km,
-            "Y":               y,
-            "Y_system":        y_system,
-            "AH":              ah,
-            "alpha":           _ALPHA,
-            "T_km":            t,
-            "s_rating":        s_rating,
-            "statement":       statement,
-            "statement_stale": False,
-            "generated_at":    datetime.utcnow(),
+            "B_km":         b_km,
+            "Y":            y,
+            "Y_system":     y_system,
+            "AH":           ah,
+            "alpha":        used_alpha,
+            "T_km":         t,
+            "s_rating":     s_rating,
+            "generated_at": datetime.utcnow(),
         }
 
     # ── Public: single assessment (drawer auto-trigger) ───────────────────────
@@ -389,7 +282,7 @@ class AcceptanceCriteriaService:
                 detail="Could not determine crash type — set manually",
             )
 
-        ac = await self._build_ac(client, assessment, vehicle_type, crash_type=crash_type)
+        ac = await self._build_ac(assessment, vehicle_type, crash_type=crash_type)
         if not ac:
             raise HTTPException(
                 status_code=422,
@@ -407,7 +300,7 @@ class AcceptanceCriteriaService:
         )
         return await self._format(assessment_id)
 
-    # ── Public: update crash type → recompute formula, mark stale ─────────────
+    # ── Public: update crash type → recompute formula ─────────────────────────
 
     async def update_crash_type(
         self,
@@ -440,30 +333,41 @@ class AcceptanceCriteriaService:
         b_km        = baseline["b_km"]
         y_system    = _S_TO_Y.get(s_rating, 10) if s_rating else 10
         y           = existing_ac.get("Y", y_system)
-        ah, t       = _compute_formula(b_km, y)
+        used_alpha  = existing_ac.get("alpha", _ALPHA)
+        ah, t       = _compute_formula(b_km, y, used_alpha)
+
+        new_ac = {
+            **existing_ac,
+            "B_km":     b_km,
+            "Y":        y,
+            "Y_system": y_system,
+            "AH":       ah,
+            "alpha":    used_alpha,
+            "T_km":     t,
+            "s_rating": s_rating or existing_ac.get("s_rating"),
+        }
+
+        # Change tracking
+        log_entry = build_change_entry(
+            assessment,
+            {"crash_type": crash_type, "ac": new_ac},
+            "manual_edit", "ac_crash_type_change",
+        )
+        if log_entry:
+            await append_change_log(self.ra_col, assessment_id, log_entry)
 
         await self.ra_col.update_one(
             {"_id": ObjectId(assessment_id)},
             {"$set": {
                 "crash_type":              crash_type,
                 "crash_type_ai_suggested": False,
-                "ac": {
-                    **existing_ac,
-                    "B_km":            b_km,
-                    "Y":               y,
-                    "Y_system":        y_system,
-                    "AH":              ah,
-                    "alpha":           _ALPHA,
-                    "T_km":            t,
-                    "s_rating":        s_rating or existing_ac.get("s_rating"),
-                    "statement_stale": True,
-                },
-                "updated_at": datetime.utcnow(),
+                "ac":                      new_ac,
+                "updated_at":              datetime.utcnow(),
             }},
         )
         return await self._format(assessment_id)
 
-    # ── Public: update Y → recompute formula, mark stale ──────────────────────
+    # ── Public: update Y → recompute formula ──────────────────────────────────
 
     async def update_y(
         self,
@@ -483,86 +387,66 @@ class AcceptanceCriteriaService:
         if not b_km:
             raise HTTPException(status_code=422, detail="No AC data yet — generate AC first")
 
-        ah, t = _compute_formula(b_km, new_y)
+        used_alpha = existing_ac.get("alpha", _ALPHA)
+        ah, t      = _compute_formula(b_km, new_y, used_alpha)
+
+        new_ac = {**existing_ac, "Y": new_y, "AH": ah, "T_km": t}
+
+        # Change tracking
+        log_entry = build_change_entry(
+            assessment,
+            {"ac": new_ac},
+            "manual_edit", "ac_y_change",
+        )
+        if log_entry:
+            await append_change_log(self.ra_col, assessment_id, log_entry)
 
         await self.ra_col.update_one(
             {"_id": ObjectId(assessment_id)},
-            {"$set": {
-                "ac": {**existing_ac, "Y": new_y, "AH": ah, "T_km": t, "statement_stale": True},
-                "updated_at": datetime.utcnow(),
-            }},
+            {"$set": {"ac": new_ac, "updated_at": datetime.utcnow()}},
         )
         return await self._format(assessment_id)
 
-    
+    # ── Public: update α → recompute T ────────────────────────────────────────
+
     async def update_alpha(
         self,
         assessment_id: str,
         hara_study_id: str,
         new_alpha:     float,
     ) -> dict:
-        """
-        Update statistical confidence α and recompute T.
-        Marks statement_stale=True. Y and B are unchanged.
-        new_alpha must be between 0 and 1 exclusive.
-        """
         await self._validate_sotif(hara_study_id)
- 
+
         if not (0 < new_alpha < 1):
             raise HTTPException(
                 status_code=422,
                 detail="Alpha must be between 0 and 1 exclusive (e.g. 0.95 for 95%)",
             )
- 
+
         assessment  = await self._get_assessment(assessment_id)
         existing_ac = assessment.get("ac") or {}
         b_km        = existing_ac.get("B_km")
         y           = existing_ac.get("Y")
- 
+
         if not b_km or not y:
             raise HTTPException(status_code=422, detail="No AC data yet — generate AC first")
- 
-        import math
+
         t = round(-math.log(1 - new_alpha) / (1.0 / (b_km * y)))
- 
-        await self.ra_col.update_one(
-            {"_id": ObjectId(assessment_id)},
-            {"$set": {
-                "ac": {
-                    **existing_ac,
-                    "alpha":           new_alpha,
-                    "T_km":            t,
-                    "statement_stale": True,
-                },
-                "updated_at": datetime.utcnow(),
-            }},
+
+        new_ac = {**existing_ac, "alpha": new_alpha, "T_km": t}
+
+        # Change tracking
+        log_entry = build_change_entry(
+            assessment,
+            {"ac": new_ac},
+            "manual_edit", "ac_alpha_change",
         )
-        return await self._format(assessment_id)
-    # ── Public: regenerate statement only ─────────────────────────────────────
-
-    async def regenerate_statement(
-        self,
-        assessment_id: str,
-        hara_study_id: str,
-    ) -> dict:
-        await self._validate_sotif(hara_study_id)
-
-        assessment   = await self._get_assessment(assessment_id)
-        vehicle_type = await self._get_vehicle_type(hara_study_id)
-        if not vehicle_type:
-            raise HTTPException(status_code=422, detail="Vehicle type not set")
-
-        client = self._get_client()
-        ac     = await self._build_ac(client, assessment, vehicle_type, statement_only=True)
-        if not ac:
-            raise HTTPException(
-                status_code=422,
-                detail="Cannot regenerate — missing crash type, severity, or existing formula values",
-            )
+        if log_entry:
+            await append_change_log(self.ra_col, assessment_id, log_entry)
 
         await self.ra_col.update_one(
             {"_id": ObjectId(assessment_id)},
-            {"$set": {"ac": ac, "updated_at": datetime.utcnow()}},
+            {"$set": {"ac": new_ac, "updated_at": datetime.utcnow()}},
         )
         return await self._format(assessment_id)
 
@@ -598,7 +482,7 @@ class AcceptanceCriteriaService:
                 if not crash_type:
                     return False
 
-                ac = await self._build_ac(client, doc, vehicle_type, crash_type=crash_type)
+                ac = await self._build_ac(doc, vehicle_type, crash_type=crash_type)
                 if not ac:
                     return False
 
@@ -628,31 +512,9 @@ class AcceptanceCriteriaService:
 
         return generated, failed
 
-    # ── Response helper ────────────────────────────────────────────────────────
+    # ── Public: bulk backfill ─────────────────────────────────────────────────
 
-    async def _format(self, assessment_id: str) -> dict:
-        doc = await self.ra_col.find_one({"_id": ObjectId(assessment_id)})
-        if not doc:
-            raise HTTPException(status_code=404, detail="Assessment not found after update")
-        ac = doc.get("ac")
-        return {
-            "assessmentId":         str(doc["_id"]),
-            "haraStudyId":          doc.get("hara_study_id"),
-            "hazardId":             doc.get("hazard_id"),
-            "scenarioId":           doc.get("scenario_id"),
-            "hazardousEvent":       doc.get("hazardous_event"),
-            "severity":             doc.get("severity"),
-            "notApplicable":        doc.get("not_applicable", False),
-            "crashType":            doc.get("crash_type"),
-            "crashTypeAiSuggested": doc.get("crash_type_ai_suggested", False),
-            "ac":                   _ac_to_api(ac) if ac else None,
-        }
-        
     async def generate_ac_bulk_backfill(self, hara_study_id: str) -> dict:
-        """
-        Generate AC for all existing assessments that are missing it.
-        Covers assessments that predated the AC feature or where pass 2 failed.
-        """
         await self._validate_sotif(hara_study_id)
 
         vehicle_type = await self._get_vehicle_type(hara_study_id)
@@ -672,18 +534,38 @@ class AcceptanceCriteriaService:
         docs = await cursor.to_list(length=None)
 
         if not docs:
-            return {"generated": 0, "failed": 0, "alreadyComplete": 0, "message": "All assessments already have AC."}
+            return {"generated": 0, "failed": 0, "total": 0, "message": "All assessments already have AC."}
 
         assessment_ids = [str(d["_id"]) for d in docs]
         generated, failed = await self.generate_ac_for_assessment_ids(
-            assessment_ids = assessment_ids,
-            hara_study_id  = hara_study_id,
-            vehicle_type   = vehicle_type,
+            assessment_ids=assessment_ids,
+            hara_study_id=hara_study_id,
+            vehicle_type=vehicle_type,
         )
 
         return {
-            "generated":      generated,
-            "failed":         failed,
-            "total":          len(assessment_ids),
-            "message":        f"Generated AC for {generated} assessment(s).",
+            "generated": generated,
+            "failed":    failed,
+            "total":     len(assessment_ids),
+            "message":   f"Generated AC for {generated} assessment(s).",
+        }
+
+    # ── Response helper ────────────────────────────────────────────────────────
+
+    async def _format(self, assessment_id: str) -> dict:
+        doc = await self.ra_col.find_one({"_id": ObjectId(assessment_id)})
+        if not doc:
+            raise HTTPException(status_code=404, detail="Assessment not found after update")
+        ac = doc.get("ac")
+        return {
+            "assessmentId":         str(doc["_id"]),
+            "haraStudyId":          doc.get("hara_study_id"),
+            "hazardId":             doc.get("hazard_id"),
+            "scenarioId":           doc.get("scenario_id"),
+            "hazardousEvent":       doc.get("hazardous_event"),
+            "severity":             doc.get("severity"),
+            "notApplicable":        doc.get("not_applicable", False),
+            "crashType":            doc.get("crash_type"),
+            "crashTypeAiSuggested": doc.get("crash_type_ai_suggested", False),
+            "ac":                   _ac_to_api(ac) if ac else None,
         }

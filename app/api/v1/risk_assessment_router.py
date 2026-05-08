@@ -170,6 +170,21 @@ async def update_risk_assessment(
     )
     return result
 
+@router.patch(
+    "/{hara_study_id}/risk-assessments/{assessment_id}/mark-changes-reviewed",
+    response_model=RiskAssessmentResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def mark_changes_reviewed(
+    hara_study_id: str,
+    assessment_id: str,
+    db:            AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Mark change_log as reviewed — clears UI highlights for this assessment."""
+    service = RiskAssessmentService(db)
+    return await service.mark_changes_reviewed(assessment_id)
+ 
+
 
 @router.delete(
     "/{hara_study_id}/risk-assessments/{assessment_id}",

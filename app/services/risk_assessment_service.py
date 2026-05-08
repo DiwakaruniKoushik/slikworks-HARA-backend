@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 import json
 import logging
 import math
@@ -13,6 +14,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 from anthropic import AsyncAnthropic
 from app.config import settings
 from app.services.rag_service import _fetch_rag_context
+from app.utils.change_tracker import build_change_entry, append_change_log
 
 from app.models.risk_assessment import (
     ASILLevel,
@@ -51,7 +53,6 @@ def get_anthropic_client() -> AsyncAnthropic:
     return AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
 
 
-
 # =============================================================================
 # JSON extraction helper
 # =============================================================================
@@ -75,7 +76,6 @@ def _extract_json(raw: str) -> dict:
 
 # =============================================================================
 # SEVERITY SECTION BUILDER
-# Vehicle-type specific. Injected into user prompt (not system) for cacheability.
 # =============================================================================
 
 def _build_severity_section(vehicle_type: str) -> str:
@@ -355,56 +355,21 @@ Apply the definition to the function's PRIMARY OUTPUT. The meaning is fixed and 
 change between scenarios:
 
 NO / NOT:     Complete absence of the intended function. Function never occurs.
-              e.g. AEB NO = braking system does not activate at all.
-
 STOPS:        Function begins correctly then ceases mid-operation.
-              e.g. AEB STOPS = braking activates then unexpectedly halts during the event.
-
 UNINTENDED:   Function activates without being commanded or required by system conditions.
-              e.g. AEB UNINTENDED = braking occurs outside defined operating conditions.
-
 LOCKED:       Function/signal becomes fixed and cannot change despite varying inputs.
-              e.g. AEB LOCKED = actuator stuck at fixed braking level, cannot release or vary.
-
-MORE:         Output exceeds intended magnitude, frequency, or duration.
-              Applicable to analog-type functions and signals ONLY.
-              NOT applicable to activation/deactivation type functions.
-              e.g. MORE braking force = excessive deceleration beyond specification.
-
-LESS:         Output is below intended magnitude, frequency, or duration.
-              Applicable to analog-type functions and signals ONLY.
-              NOT applicable to activation/deactivation type functions.
-              e.g. LESS braking force = insufficient deceleration relative to design intent.
-
+MORE:         Output exceeds intended magnitude, frequency, or duration. Analog-type only.
+LESS:         Output is below intended magnitude, frequency, or duration. Analog-type only.
 EARLY:        Function/event occurs before the intended time.
-              e.g. AEB EARLY = braking activates before sensor stabilization or threat confirmation.
-
 LATE:         Function/event occurs after the intended time.
-              e.g. AEB LATE = delayed braking response, threat already critical before activation.
-
 REVERSE:      Direction, polarity, sequence, or logical meaning is opposite to design intent.
-              e.g. AEB REVERSE = torque sign inversion causing acceleration instead of deceleration.
-              e.g. Steering REVERSE = correction applied in wrong direction, amplifying the deviation.
-
 UNEVEN:       Parameter varies inconsistently when uniformity or symmetry is expected.
-              Applicable ONLY when symmetry is expected across channels or components.
-              e.g. UNEVEN braking = asymmetric brake force left vs right causing yaw.
-
 INTERMITTENT: Function repeatedly starts and stops unpredictably.
-              e.g. AEB INTERMITTENT = sporadic braking activation/deactivation cycles during event.
 
 CRITICAL CONSISTENCY RULE:
 Each guideword has ONE physical meaning when applied to a given function's output.
 That meaning does not change between scenarios in the same assessment batch.
-Before assessing any scenario: determine what "[guideword] of [function output]" means
-physically (using the definitions above), then apply that same interpretation uniformly
-across ALL scenarios. Never re-derive the guideword meaning per scenario.
 
-Severity (same scale as always):
-S0 = No injuries
-S1 = Light to moderate injuries
-S2 = Severe to life-threatening (survival probable)
-S3 = Life-threatening to fatal (survival uncertain)
 Severity guidance specific to vehicle type is provided in the user prompt — follow it exactly.
 
 Controllability:
@@ -414,61 +379,26 @@ C2 = Normally controllable (90-99% can avoid harm)
 C3 = Difficult to control (<90% can avoid harm)
 
 SOTIF Controllability Calibration:
-The key distinction from ISO 26262 is onset — a functional insufficiency is typically
-gradual, not sudden. Use this to calibrate across the full scale:
+C0 — Clearly perceivable signal with sufficient time/space. No harm if normal action taken.
+C1 — Gradual and perceivable onset. >99% of attentive drivers detect and respond.
+C2 — Gradual but requires active attention. 90-99% can respond.
+C3 — Sudden-effective outcome, driver disengaged, masked by environment, or very short time-to-harm.
 
-C0 — The insufficiency produces a clearly perceivable signal (warning, sound, or
-     noticeable vehicle behaviour change) with sufficient time and space for the driver
-     or traffic participant to respond fully. No harm results if normal action is taken.
-     Example: minor lane drift on an empty road that the driver immediately corrects.
-
-C1 — Onset is gradual and perceivable. >99% of attentive drivers can detect and respond
-     in time. Applies to low-speed scenarios, clear environmental conditions, or
-     insufficiencies with obvious physical manifestation that allow easy intervention.
-     Example: slight speed creep in adaptive cruise on clear highway — driver notices
-     and overrides immediately.
-
-C2 — Onset is gradual but requires active attention to detect. 90-99% of drivers can
-     respond. Typical for highway or urban scenarios where the insufficiency develops
-     over 1-3 seconds and a monitoring driver would notice but requires deliberate action.
-     Example: late AEB activation at moderate speed — most drivers can supplement braking.
-
-C3 — One or more of the following applies:
-     * The insufficiency produces a sudden-effective physical outcome despite gradual onset
-       (unintended braking, abrupt steering correction, unexpected acceleration).
-     * The driver is in an autonomous monitoring role and may be disengaged from active
-       driving (out-of-the-loop effect cancels the gradual onset advantage).
-     * Environmental conditions (night, rain, tunnel, glare) mask the insufficiency until
-       too late to respond.
-     * The scenario provides very short time-to-harm (high-speed, close following distance).
-     Example: unintended AEB in a tunnel at highway speed — following traffic cannot react.
-
-Automation-type specific guidance:
-- Driver in Vehicle — Non-Autonomous: driver is actively engaged. Gradual onset fully
-  applies. C0 and C1 are realistic for many SOTIF scenarios — do NOT default to C2/C3
-  without specific justification from the scenario.
-- Driver in Vehicle — Autonomous: driver is in a monitoring role and may be disengaged.
-  The out-of-the-loop effect typically cancels the gradual onset advantage. Default to
-  C2 unless the scenario explicitly provides a re-engagement signal. Use C3 if the
-  insufficiency produces a sudden physical effect.
-- Driver not in Vehicle — Autonomous: set driver_controllability=C3 always. Focus
-  entirely on traffic_participant_controllability using the scale above.
+Automation-type specific:
+- Non-Autonomous: driver actively engaged. C0/C1 realistic for many SOTIF scenarios.
+- Autonomous: driver monitoring. Default C2, use C3 for sudden physical effects.
+- Driver not in Vehicle: driver_controllability=C3 always. Focus on traffic participants.
 
 Always provide both driver_controllability and traffic_participant_controllability.
-Reference the automation type and specific onset characteristics in controllability_rationale.
 
 Final controllability rules:
-- Driver in Vehicle — Non-Autonomous: controllability = driver_controllability
-- Driver in Vehicle — Autonomous: server computes weighted average; still provide your estimate
-- Driver not in Vehicle — Autonomous: controllability = traffic_participant_controllability; driver_controllability = C3
+- Non-Autonomous: controllability = driver_controllability
+- Autonomous: server computes weighted average; still provide your estimate
+- Driver not in Vehicle: controllability = traffic_participant_controllability
 
 Safety Goal and Safe State Rules:
-- If severity=S0 OR controllability=C0: set safety_goal=null, safe_state=null
-- Otherwise (severity>S0 AND controllability>C0):
-  * safety_goal must begin with "Prevent", "Avoid", or "Ensure"
-  * Must address the ROOT functional insufficiency at the highest abstraction level
-  * Solution-agnostic, scenario-agnostic, single sentence
-  * safe_state: solution-agnostic, single sentence, describes vehicle condition with no unreasonable risk
+- If severity=S0 OR controllability=C0: safety_goal=null, safe_state=null
+- Otherwise: safety_goal begins with Prevent/Avoid/Ensure, solution-agnostic, single sentence
 
 User Assumptions:
 - Treat as hard constraints. Reference the most relevant ones in your rationale."""
@@ -488,7 +418,6 @@ def _build_sotif_user_prompt(
     vehicle_type:             str = "",
     rag_context:              str = "",
 ) -> str:
-    # ── Vehicle info block ────────────────────────────────────────────────────
     vehicle_block = ""
     if vehicle_info:
         lines = []
@@ -503,7 +432,6 @@ def _build_sotif_user_prompt(
         if lines:
             vehicle_block = "\nVehicle Information:\n" + "\n".join(lines)
 
-    # ── Automation block ──────────────────────────────────────────────────────
     automation_block = ""
     if automation_type:
         _automation_labels = {
@@ -517,7 +445,6 @@ def _build_sotif_user_prompt(
         label = _automation_labels.get(automation_type, automation_type)
         automation_block = f"\nVehicle Automation Type: {label}"
 
-    # ── Assumptions block ─────────────────────────────────────────────────────
     assumptions_block = ""
     if assumptions:
         lines = [f"  {i+1}. {a}" for i, a in enumerate(assumptions)]
@@ -526,7 +453,6 @@ def _build_sotif_user_prompt(
             + "\n".join(lines)
         )
 
-    # ── Function × guideword block ────────────────────────────────────────────
     fgl_block = ""
     if function_guideword_links:
         func_gws: dict[str, list[str]] = defaultdict(list)
@@ -535,14 +461,11 @@ def _build_sotif_user_prompt(
             gw = fgl.get("guideword_name") or fgl.get("guidewordName", "")
             if fn and gw and gw not in func_gws[fn]:
                 func_gws[fn].append(gw)
-
         if func_gws:
             fn_count = len(func_gws)
             lines = [
                 f"\nFunctions and their insufficiency modes from HAZOP ({fn_count} unique function(s)):",
-                "These represent known ways each function can operate insufficiently.",
                 "Your hazardous_event and rationale MUST reference the specific function(s) involved.",
-                "Apply the guideword definitions from the HAZOP Guideword Reference above.",
             ]
             for fn, gws in func_gws.items():
                 lines.append(f"  Function: {fn}")
@@ -550,10 +473,7 @@ def _build_sotif_user_prompt(
                     lines.append(f"    • Insufficiency mode: {gw}")
             fgl_block = "\n".join(lines)
 
-    # ── Severity section ──────────────────────────────────────────────────────
     severity_section = _build_severity_section(vehicle_type)
-
-    # ── RAG context block ─────────────────────────────────────────────────────
     rag_block = f"\n\n{rag_context}" if rag_context else ""
 
     return f"""Hazard ID: {hazard_id}
@@ -572,7 +492,7 @@ Focus on functional insufficiency — not fault or failure."""
 
 
 # =============================================================================
-# DEDUP PROMPT (shared by ISO 26262 and SOTIF — operates on goal text only)
+# DEDUP PROMPT
 # =============================================================================
 
 _DEDUP_SYSTEM_PROMPT = """You are an expert functional safety engineer.
@@ -658,15 +578,7 @@ class RiskAssessmentService:
         weighted = max(0, min(3, weighted))
         return _C_INV[weighted]
 
-    def _resolve_controllability(
-        self,
-        ai_data:         dict,
-        automation_type: str,
-    ) -> Optional[str]:
-        """
-        Apply controllability rules based on automation type.
-        Shared by both ISO 26262 and SOTIF generation paths.
-        """
+    def _resolve_controllability(self, ai_data: dict, automation_type: str) -> Optional[str]:
         driver_c  = ai_data.get("driver_controllability")
         traffic_c = ai_data.get("traffic_participant_controllability")
 
@@ -679,7 +591,6 @@ class RiskAssessmentService:
             c = traffic_c or ai_data.get("controllability")
         else:
             c = driver_c or ai_data.get("controllability")
-
         return c
 
     # ── Comments ──────────────────────────────────────────────────────────────
@@ -705,7 +616,7 @@ class RiskAssessmentService:
         updated = await self.repo.update_comments(assessment_id, serialized)
         return self._to_response(updated)
 
-    # ── Pass 2: deduplication ─────────────────────────────────────────────────
+    # ── Deduplication ─────────────────────────────────────────────────────────
 
     async def _deduplicate_safety_goals(self, hara_study_id: str) -> None:
         def sg_sort_key(sg_id: str) -> int:
@@ -732,11 +643,8 @@ class RiskAssessmentService:
         try:
             message = await client.messages.create(
                 model="claude-sonnet-4-20250514", max_tokens=2048, temperature=0,
-                system=[{
-                    "type": "text",
-                    "text": _DEDUP_SYSTEM_PROMPT,
-                    "cache_control": {"type": "ephemeral"},
-                }],
+                system=[{"type": "text", "text": _DEDUP_SYSTEM_PROMPT,
+                         "cache_control": {"type": "ephemeral"}}],
                 messages=[{"role": "user", "content": prompt}],
             )
         except Exception as exc:
@@ -788,7 +696,7 @@ class RiskAssessmentService:
         if renumber_remap:
             await self.repo.bulk_remap_safety_goals(hara_study_id, renumber_remap)
 
-    # ── Pass 1: ISO 26262 single-pair generation ──────────────────────────────
+    # ── ISO 26262 single-pair generation ──────────────────────────────────────
 
     async def _generate_single_iso26262(
         self,
@@ -809,10 +717,8 @@ class RiskAssessmentService:
         client = get_anthropic_client()
 
         rag_context, rag_chunks = await _fetch_rag_context(
-            hazard_name=hazard_name,
-            hazard_description=hazard_description,
-            scenario_description=scenario_description,
-            standard="iso26262",
+            hazard_name=hazard_name, hazard_description=hazard_description,
+            scenario_description=scenario_description, standard="iso26262",
         )
 
         vehicle_type = vehicle_info.get("vehicle_type", "") or ""
@@ -820,17 +726,13 @@ class RiskAssessmentService:
             hazard_id, hazard_name, hazard_description,
             scenario_description, exposure, exposure_rationale,
             vehicle_info, automation_type, assumptions,
-            vehicle_type=vehicle_type,
-            rag_context=rag_context,
+            vehicle_type=vehicle_type, rag_context=rag_context,
         )
 
         message = await client.messages.create(
             model="claude-sonnet-4-20250514", max_tokens=1024,
-            system=[{
-                "type": "text",
-                "text": _SYSTEM_PROMPT,
-                "cache_control": {"type": "ephemeral"},
-            }],
+            system=[{"type": "text", "text": _SYSTEM_PROMPT,
+                     "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content": prompt}],
         )
 
@@ -853,7 +755,11 @@ class RiskAssessmentService:
                 "is_generated": True, "status": "in_progress",
                 "rag_chunks": rag_chunks if rag_chunks else None,
             }
+            # ── Change tracking (N/A path) ──
             if existing:
+                log_entry = build_change_entry(existing, changes, "system:generate_all", "generate_all")
+                if log_entry:
+                    await append_change_log(self.repo.collection, str(existing.id), log_entry)
                 return self._to_response(await self.repo.update_fields(str(existing.id), changes))
             return self._to_response(await self.repo.create(RiskAssessmentCreate(
                 hara_study_id=hara_study_id, hazard_id=hazard_id, scenario_id=scenario_id, **changes,
@@ -873,8 +779,7 @@ class RiskAssessmentService:
             "severity": s, "severity_rationale": ai_data.get("severity_rationale"),
             "controllability": c,
             "controllability_rationale": ai_data.get("controllability_rationale"),
-            "asil": asil,
-            "unreasonable_risk": None,
+            "asil": asil, "unreasonable_risk": None,
             "safety_goal":    None if is_qm else ai_data.get("safety_goal"),
             "safety_goal_id": None if is_qm else sg_id,
             "safe_state":     None if is_qm else ai_data.get("safe_state"),
@@ -882,13 +787,17 @@ class RiskAssessmentService:
             "rag_chunks": rag_chunks if rag_chunks else None,
         }
 
+        # ── Change tracking (applicable path) ──
         if existing:
+            log_entry = build_change_entry(existing, changes, "system:generate_all", "generate_all")
+            if log_entry:
+                await append_change_log(self.repo.collection, str(existing.id), log_entry)
             return self._to_response(await self.repo.update_fields(str(existing.id), changes))
         return self._to_response(await self.repo.create(RiskAssessmentCreate(
             hara_study_id=hara_study_id, hazard_id=hazard_id, scenario_id=scenario_id, **changes,
         )))
 
-    # ── Pass 1: SOTIF single-pair generation ──────────────────────────────────
+    # ── SOTIF single-pair generation ──────────────────────────────────────────
 
     async def _generate_single_sotif(
         self,
@@ -910,10 +819,8 @@ class RiskAssessmentService:
         client = get_anthropic_client()
 
         rag_context, rag_chunks = await _fetch_rag_context(
-            hazard_name=hazard_name,
-            hazard_description=hazard_description,
-            scenario_description=scenario_description,
-            standard="iso21448",
+            hazard_name=hazard_name, hazard_description=hazard_description,
+            scenario_description=scenario_description, standard="iso21448",
         )
 
         vehicle_type = vehicle_info.get("vehicle_type", "") or ""
@@ -922,17 +829,13 @@ class RiskAssessmentService:
             scenario_description, exposure, exposure_rationale,
             vehicle_info, automation_type, assumptions,
             function_guideword_links or [],
-            vehicle_type=vehicle_type,
-            rag_context=rag_context,
+            vehicle_type=vehicle_type, rag_context=rag_context,
         )
 
         message = await client.messages.create(
             model="claude-sonnet-4-20250514", max_tokens=1024,
-            system=[{
-                "type": "text",
-                "text": _SOTIF_SYSTEM_PROMPT,
-                "cache_control": {"type": "ephemeral"},
-            }],
+            system=[{"type": "text", "text": _SOTIF_SYSTEM_PROMPT,
+                     "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content": prompt}],
         )
 
@@ -955,7 +858,11 @@ class RiskAssessmentService:
                 "is_generated": True, "status": "in_progress",
                 "rag_chunks": rag_chunks if rag_chunks else None,
             }
+            # ── Change tracking (N/A path) ──
             if existing:
+                log_entry = build_change_entry(existing, changes, "system:generate_all", "generate_all")
+                if log_entry:
+                    await append_change_log(self.repo.collection, str(existing.id), log_entry)
                 return self._to_response(await self.repo.update_fields(str(existing.id), changes))
             return self._to_response(await self.repo.create(RiskAssessmentCreate(
                 hara_study_id=hara_study_id, hazard_id=hazard_id, scenario_id=scenario_id, **changes,
@@ -975,8 +882,7 @@ class RiskAssessmentService:
             "severity": s, "severity_rationale": ai_data.get("severity_rationale"),
             "controllability": c,
             "controllability_rationale": ai_data.get("controllability_rationale"),
-            "asil":             None,
-            "unreasonable_risk": unreasonable_risk,
+            "asil": None, "unreasonable_risk": unreasonable_risk,
             "safety_goal":    None if not has_unreasonable_risk else ai_data.get("safety_goal"),
             "safety_goal_id": None if not has_unreasonable_risk else sg_id,
             "safe_state":     None if not has_unreasonable_risk else ai_data.get("safe_state"),
@@ -984,7 +890,11 @@ class RiskAssessmentService:
             "rag_chunks": rag_chunks if rag_chunks else None,
         }
 
+        # ── Change tracking (applicable path) ──
         if existing:
+            log_entry = build_change_entry(existing, changes, "system:generate_all", "generate_all")
+            if log_entry:
+                await append_change_log(self.repo.collection, str(existing.id), log_entry)
             return self._to_response(await self.repo.update_fields(str(existing.id), changes))
         return self._to_response(await self.repo.create(RiskAssessmentCreate(
             hara_study_id=hara_study_id, hazard_id=hazard_id, scenario_id=scenario_id, **changes,
@@ -993,22 +903,12 @@ class RiskAssessmentService:
     # ── Dispatcher ────────────────────────────────────────────────────────────
 
     async def _generate_single(
-        self,
-        hara_study_id:            str,
-        hazard_id:                str,
-        hazard_name:              str,
-        hazard_description:       str,
-        scenario_id:              str,
-        scenario_description:     str,
-        exposure:                 ExposureLevel,
-        exposure_rationale:       str,
-        safety_goal_sequence:     int,
-        vehicle_info:             dict,
-        automation_type:          str,
-        assumptions:              list[str],
-        existing,
-        function_guideword_links: list = None,
-        study_type:               str  = "iso26262",
+        self, hara_study_id: str, hazard_id: str, hazard_name: str,
+        hazard_description: str, scenario_id: str, scenario_description: str,
+        exposure: ExposureLevel, exposure_rationale: str,
+        safety_goal_sequence: int, vehicle_info: dict, automation_type: str,
+        assumptions: list[str], existing,
+        function_guideword_links: list = None, study_type: str = "iso26262",
     ) -> RiskAssessmentResponse:
         if study_type == "sotif":
             return await self._generate_single_sotif(
@@ -1024,16 +924,14 @@ class RiskAssessmentService:
             existing,
         )
 
-    # ── Generate all (two-pass, batched) ──────────────────────────────────────
+    # ── Generate all ──────────────────────────────────────────────────────────
 
     async def generate_all(self, hara_study_id: str, force: bool = False) -> GenerateAllResponse:
         hara_study_doc = await self.hara_studies_col.find_one({"_id": ObjectId(hara_study_id)})
         study_type = hara_study_doc.get("study_type", "iso26262") if hara_study_doc else "iso26262"
         logger.info(f"[GENERATE] study_type={study_type} for hara_study_id={hara_study_id}")
 
-        hazard_docs = await self.hazards_col.find(
-            {"hara_study_id": hara_study_id}
-        ).to_list(length=None)
+        hazard_docs = await self.hazards_col.find({"hara_study_id": hara_study_id}).to_list(length=None)
         print(f"🔍 Hazards found: {len(hazard_docs)}")
 
         if not hazard_docs:
@@ -1042,19 +940,14 @@ class RiskAssessmentService:
                 detail="No hazards found. Add hazards before generating risk assessments.",
             )
 
-        mapping_docs = await self.mappings_col.find(
-            {"hara_study_id": hara_study_id}
-        ).to_list(length=None)
-
+        mapping_docs = await self.mappings_col.find({"hara_study_id": hara_study_id}).to_list(length=None)
         hazard_to_scenarios: dict[str, list[str]] = {}
         for m in mapping_docs:
             hid = m.get("hazard_id")
             for sid in m.get("operating_scenario_ids", []):
                 hazard_to_scenarios.setdefault(hid, []).append(str(sid))
 
-        scenario_docs = await self.scenarios_col.find(
-            {"hara_study_id": hara_study_id}
-        ).to_list(length=None)
+        scenario_docs = await self.scenarios_col.find({"hara_study_id": hara_study_id}).to_list(length=None)
         scenario_map = {str(s["_id"]): s for s in scenario_docs}
 
         vehicle_info_doc = await self.studies_col.find_one({"hara_study_id": hara_study_id})
@@ -1070,8 +963,7 @@ class RiskAssessmentService:
 
         existing_docs = await self.repo.get_by_study(hara_study_id)
         existing_map: dict[str, object] = {
-            f"{a.hazard_id}:{a.scenario_id}": a
-            for a in existing_docs
+            f"{a.hazard_id}:{a.scenario_id}": a for a in existing_docs
         }
 
         next_sg    = await self.repo.get_next_safety_goal_sequence(hara_study_id)
@@ -1090,36 +982,21 @@ class RiskAssessmentService:
                 scenario = scenario_map.get(sid)
                 if not scenario:
                     continue
-
                 exposure           = scenario.get("exposure")
                 exposure_rationale = scenario.get("exposure_rationale")
-
                 if not exposure:
                     logger.warning(f"⚠️ Skipping {hid}/{sid} — exposure not set")
                     missing_exposure += 1
                     continue
-
                 existing = existing_map.get(f"{hid}:{sid}")
                 if existing and existing.is_generated and not force:
                     skipped += 1
                     continue
-
                 tasks.append((
-                    hara_study_id,
-                    hid,
-                    hazard.get("name", ""),
-                    hazard.get("description", ""),
-                    sid,
-                    scenario.get("scenario", "") or scenario.get("description", ""),
-                    exposure,
-                    exposure_rationale or "",
-                    sg_counter,
-                    vehicle_info,
-                    automation_type,
-                    assumptions,
-                    existing,
-                    fgl,
-                    study_type,
+                    hara_study_id, hid, hazard.get("name", ""), hazard.get("description", ""),
+                    sid, scenario.get("scenario", "") or scenario.get("description", ""),
+                    exposure, exposure_rationale or "", sg_counter,
+                    vehicle_info, automation_type, assumptions, existing, fgl, study_type,
                 ))
                 sg_counter += 1
 
@@ -1165,14 +1042,13 @@ class RiskAssessmentService:
                 await self._deduplicate_safety_goals(hara_study_id)
             except Exception as exc:
                 logger.error(f"Safety goal deduplication failed (non-fatal): {exc}")
- 
+
         # ── Pass 2: Generate AC for SOTIF studies ─────────────────────────
         ac_generated = 0
         ac_failed    = 0
         if study_type == "sotif" and applicable_count > 0:
             vt = vehicle_info.get("vehicle_type") if vehicle_info else None
             if vt:
-                # Collect IDs of assessments generated in pass 1 (non-NA)
                 pass2_ids = [
                     str(r.id) for r in generated_items
                     if r and not getattr(r, "not_applicable", False)
@@ -1181,16 +1057,16 @@ class RiskAssessmentService:
                     try:
                         ac_svc = AcceptanceCriteriaService(self.db)
                         ac_generated, ac_failed = await ac_svc.generate_ac_for_assessment_ids(
-                            assessment_ids = pass2_ids,
-                            hara_study_id  = hara_study_id,
-                            vehicle_type   = vt,
+                            assessment_ids=pass2_ids,
+                            hara_study_id=hara_study_id,
+                            vehicle_type=vt,
                         )
                         print(f"🔍 AC pass 2 — generated={ac_generated}, failed={ac_failed}")
                     except Exception as exc:
                         logger.error(f"AC pass 2 failed (non-fatal): {exc}")
             else:
                 logger.warning("[AC] Pass 2 skipped — vehicle type not set")
- 
+
         all_assessments = await self.repo.get_by_study(hara_study_id)
 
         print(
@@ -1243,14 +1119,32 @@ class RiskAssessmentService:
             if "safety_goal" in changes and changes.get("safety_goal") and not changes.get("safety_goal_id"):
                 next_seq = await self.repo.get_next_safety_goal_sequence(existing.hara_study_id)
                 changes["safety_goal_id"] = f"SG-{next_seq:03d}"
-
         else:
             if "safety_goal" in changes and changes.get("safety_goal") and not changes.get("safety_goal_id"):
                 next_seq = await self.repo.get_next_safety_goal_sequence(existing.hara_study_id)
                 changes["safety_goal_id"] = f"SG-{next_seq:03d}"
             changes = self._recompute_asil(changes, existing)
 
+        # ── Change tracking ──
+        log_entry = build_change_entry(existing, changes, "manual_edit", "manual_edit")
+        if log_entry:
+            await append_change_log(self.repo.collection, assessment_id, log_entry)
+
         updated = await self.repo.update_fields(assessment_id, changes)
+        return self._to_response(updated)
+
+    async def mark_changes_reviewed(self, assessment_id: str) -> RiskAssessmentResponse:
+        """Mark the change_log as reviewed (clears highlights in the UI)"""
+        existing = await self.repo.get_by_id(assessment_id)
+        if not existing:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Risk assessment not found"
+            )
+            
+        updated = await self.repo.update_fields(
+            assessment_id,
+            {"change_log_reviewed_at": datetime.utcnow()}
+        )
         return self._to_response(updated)
 
     async def delete(self, assessment_id: str) -> dict:
