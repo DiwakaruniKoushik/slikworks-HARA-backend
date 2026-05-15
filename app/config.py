@@ -99,7 +99,7 @@ class Settings(BaseSettings):
         elif env == "preview":
             return "https://slikworks-collaboration-service-preview.up.railway.app"
         elif env == "production":
-            return "https://slikworks-collaboration-service-production.up.railway.app"
+            return "https://dynamic-learning-production-26ca.up.railway.app"
         return "http://127.0.0.1:5001"
 
     @property
