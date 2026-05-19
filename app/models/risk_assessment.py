@@ -122,6 +122,7 @@ class RiskAssessmentBase(BaseModel):
     hazard_id:                  str
     scenario_id:                str
     hazardous_event:            Optional[str]                  = None
+    hazardous_event_rationale:  Optional[str]                  = None
     exposure:                   Optional[ExposureLevel]        = None
     exposure_rationale:         Optional[str]                  = None
     severity:                   Optional[SeverityLevel]        = None
@@ -154,6 +155,7 @@ class RiskAssessmentCreate(RiskAssessmentBase):
 class RiskAssessmentUpdate(BaseModel):
     """All fields optional — used for both AI writes and manual overrides."""
     hazardous_event:            Optional[str]                  = None
+    hazardous_event_rationale:  Optional[str]                  = None
     exposure:                   Optional[ExposureLevel]        = None
     exposure_rationale:         Optional[str]                  = None
     severity:                   Optional[SeverityLevel]        = None
@@ -216,6 +218,7 @@ class RiskAssessmentResponse(BaseModel):
     hazard_id:                  str
     scenario_id:                str
     hazardous_event:            Optional[str]                  = None
+    hazardous_event_rationale:  Optional[str]                  = None
     exposure:                   Optional[ExposureLevel]        = None
     exposure_rationale:         Optional[str]                  = None
     severity:                   Optional[SeverityLevel]        = None

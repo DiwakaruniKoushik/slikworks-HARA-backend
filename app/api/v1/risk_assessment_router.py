@@ -19,6 +19,13 @@ from app.models.risk_assessment import (
     PropagateGoalTextResponse,
 )
 from app.services.risk_assessment_service import RiskAssessmentService
+from app.services.verification_service import VerificationService
+from app.models.verification import (
+    Stage1VerifyRequest, Stage1VerifyResponse,
+    Stage2VerifyRequest, Stage2VerifyResponse,
+    Stage3VerifyRequest, Stage3VerifyResponse,
+    Stage4VerifyRequest, Stage4VerifyResponse,
+)
 from app.utils.webhook_helper import trigger_hara_update_webhook
 
 router = APIRouter()
@@ -56,6 +63,128 @@ async def get_risk_assessments(
 ):
     service = RiskAssessmentService(db)
     return await service.get_all(hara_study_id)
+
+
+# ── Verification pipeline ─────────────────────────────────────────────────────
+
+@router.post(
+    "/{hara_study_id}/verify/stage-1",
+    response_model=Stage1VerifyResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def verify_stage_1(
+    hara_study_id: str,
+    data:          Stage1VerifyRequest,
+    db:            AsyncIOMotorDatabase = Depends(get_db),
+):
+    """
+    Stage 1 of HARA verification — data integrity sweep.
+    Deduplicates hazards / scenarios / assessments, removes orphan rows,
+    and fills blank hazardous events with the canonical "No Hazardous Event" text.
+    """
+    service = VerificationService(db)
+    result  = await service.run_stage_1(hara_study_id)
+    if result.issues_fixed > 0:
+        await trigger_hara_update_webhook(
+            project_id=data.project_id,
+            user_email=data.requested_by,
+            update_type="risk_assessment",
+            hara_id=hara_study_id,
+            metadata={"changeType": "verify_stage_1", "fixed": result.issues_fixed},
+        )
+    return result
+
+
+@router.post(
+    "/{hara_study_id}/verify/stage-2",
+    response_model=Stage2VerifyResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def verify_stage_2(
+    hara_study_id: str,
+    data:          Stage2VerifyRequest,
+    db:            AsyncIOMotorDatabase = Depends(get_db),
+):
+    """
+    Stage 2 of HARA verification — text quality.
+    Expands abbreviations on first use, converts imperial units to metric,
+    and fixes grammar in every text field across hazards, scenarios,
+    and risk assessments. Stage 1 stub rows are skipped.
+    """
+    service = VerificationService(db)
+    result  = await service.run_stage_2(hara_study_id)
+    if result.issues_fixed > 0:
+        await trigger_hara_update_webhook(
+            project_id=data.project_id,
+            user_email=data.requested_by,
+            update_type="risk_assessment",
+            hara_id=hara_study_id,
+            metadata={"changeType": "verify_stage_2", "fixed": result.issues_fixed},
+        )
+    return result
+
+
+@router.post(
+    "/{hara_study_id}/verify/stage-3",
+    response_model=Stage3VerifyResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def verify_stage_3(
+    hara_study_id: str,
+    data:          Stage3VerifyRequest,
+    db:            AsyncIOMotorDatabase = Depends(get_db),
+):
+    """
+    Stage 3 of HARA verification — assumption compliance.
+    For every applicable assessment, checks whether it contradicts a project
+    assumption. Conservative: only lowers scores when the assumption forces it,
+    otherwise rewrites rationales. Marks rows not_applicable when the scenario
+    is fundamentally incompatible with an assumption. Recomputes ASIL after
+    score changes. Skipped entirely when no assumptions are configured.
+    """
+    service = VerificationService(db)
+    result  = await service.run_stage_3(hara_study_id)
+    if result.issues_fixed > 0:
+        await trigger_hara_update_webhook(
+            project_id=data.project_id,
+            user_email=data.requested_by,
+            update_type="risk_assessment",
+            hara_id=hara_study_id,
+            metadata={"changeType": "verify_stage_3", "fixed": result.issues_fixed},
+        )
+    return result
+
+
+@router.post(
+    "/{hara_study_id}/verify/stage-4",
+    response_model=Stage4VerifyResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def verify_stage_4(
+    hara_study_id: str,
+    data:          Stage4VerifyRequest,
+    db:            AsyncIOMotorDatabase = Depends(get_db),
+):
+    """
+    Stage 4 of HARA verification — score consistency.
+    Clusters every applicable assessment study-wide by similar hazardous
+    event (for severity) and similar scenario (for controllability), then
+    pulls every cluster member to the cluster median (tie-break high =
+    conservative). ASIL is recomputed when scores change; safety goal /
+    safe state cleared on QM downgrade. Rows with null scores are left
+    alone — Stage 4 normalizes existing scores, doesn't invent new ones.
+    """
+    service = VerificationService(db)
+    result  = await service.run_stage_4(hara_study_id)
+    if result.issues_fixed > 0:
+        await trigger_hara_update_webhook(
+            project_id=data.project_id,
+            user_email=data.requested_by,
+            update_type="risk_assessment",
+            hara_id=hara_study_id,
+            metadata={"changeType": "verify_stage_4", "fixed": result.issues_fixed},
+        )
+    return result
 
 
 # ── Safety goal list ──────────────────────────────────────────────────────────
