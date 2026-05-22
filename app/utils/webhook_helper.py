@@ -28,60 +28,36 @@ async def trigger_hara_update_webhook(
     metadata: Optional[Dict[str, Any]] = None
 ):
     """Trigger webhook to broadcast HARA update"""
-    
-    print(f" Trigger HARA update webhook called")
-    print(f"  - project_id: {project_id}")
-    print(f"  - user_email: {user_email}")
-    print(f"  - update_type: {update_type}")
-    print(f"  - hara_id: {hara_id}")
-    
-    if metadata:
-        print(f"  - metadata: {metadata}")
+
+    logger.debug("Trigger HARA update webhook: project=%s hara=%s type=%s user=%s",
+                 project_id, hara_id, update_type, user_email)
 
     if not settings.COLLABORATION_BACKEND_URL:
-        print("❌ COLLABORATION_BACKEND_URL not configured!")
         logger.warning("COLLABORATION_BACKEND_URL not configured, skipping webhook")
         return
 
-    try: 
-        webhook_url = f"{settings.COLLABORATION_BACKEND_URL}/api/v1/webhooks/hara-updated"
-        print(f"Sending webhook to: {webhook_url}")
-        
-        payload = {
-            "projectId": project_id,
-            "updatedBy": user_email,
-            "updateType": update_type,
-            "haraId": hara_id,
-            **(metadata or {})
-        }
-        
-        print(f" Payload: {payload}")
-        
-        async with httpx.AsyncClient(timeout = 5.0) as client:
-            response = await client.post(webhook_url, json = payload)
-            
-            print(f" Response status: {response.status_code}")
-            print(f"Response_body: {response.text}")
-            
-            if response.status_code == 200:
-                logger.info(
-                    f"✅ Triggered HARA webhook: project={project_id}, "
-                    f"hara={hara_id}, type={update_type}, user={user_email}"
-                )
-                print("✅ Webhook sent successfully!")
-            else:
-                logger.warning(
-                    f"⚠️ Webhook call failed with status {response.status_code}: "
-                    f"{response.text}"
-                )
-                print(f"⚠️ Webhook failed: {response.status_code}")
+    webhook_url = f"{settings.COLLABORATION_BACKEND_URL}/api/v1/webhooks/hara-updated"
+    payload = {
+        "projectId": project_id,
+        "updatedBy": user_email,
+        "updateType": update_type,
+        "haraId": hara_id,
+        **(metadata or {})
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            response = await client.post(webhook_url, json=payload)
+
+        if response.status_code == 200:
+            logger.info("Webhook OK: project=%s hara=%s type=%s user=%s",
+                        project_id, hara_id, update_type, user_email)
+        else:
+            logger.warning("Webhook returned %s: %s", response.status_code, response.text)
 
     except httpx.ConnectError as e:
-        print(f"❌ Cannot connect to collaboration backend: {e}")
-        logger.error(f"❌ Connection error: {e}")
+        logger.error("Cannot connect to collaboration backend: %s", e)
     except httpx.TimeoutException:
-        print(f"❌ Webhook timeout!")
-        logger.error(f"❌ Webhook timeout for project {project_id}")
+        logger.error("Webhook timeout for project %s", project_id)
     except Exception as e:
-        print(f"❌ Webhook exception: {e}")
-        logger.error(f"❌ Failed to trigger HARA webhook: {e}")
+        logger.error("Failed to trigger HARA webhook: %s", e)
