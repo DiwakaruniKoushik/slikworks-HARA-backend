@@ -273,3 +273,54 @@ async def rename_hara_study(
     )
 
     return _hara_response(updated)
+
+# =============================================================================
+# VERIFICATION STATE
+# =============================================================================
+
+class SaveVerifyResultRequest(BaseModel):
+    stages: List[dict]
+    total_fixes: int
+    requested_by: str
+
+@router.patch("/hara/{hara_id}/verify-result")
+async def save_verify_result(
+    hara_id:       str,
+    data:          SaveVerifyResultRequest,
+    db:            AsyncIOMotorDatabase = Depends(get_db),
+):
+    if not await db.hara_studies.find_one({"_id": ObjectId(hara_id)}):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="HARA study not found")
+
+    await db.hara_studies.update_one(
+        {"_id": ObjectId(hara_id)},
+        {"$set": {
+            "last_verified_at":     datetime.utcnow().isoformat(),
+            "last_verify_result":   {
+                "stages":      data.stages,
+                "total_fixes": data.total_fixes,
+            },
+            "last_verified_by":     data.requested_by,
+            "updated_at":           datetime.utcnow().isoformat(),
+        }},
+    )
+    return {"success": True}
+
+
+@router.get("/hara/{hara_id}/verify-result")
+async def get_verify_result(
+    hara_id: str,
+    db:      AsyncIOMotorDatabase = Depends(get_db),
+):
+    doc = await db.hara_studies.find_one(
+        {"_id": ObjectId(hara_id)},
+        {"last_verified_at": 1, "last_verify_result": 1, "last_verified_by": 1},
+    )
+    if not doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="HARA study not found")
+
+    return {
+        "lastVerifiedAt":    doc.get("last_verified_at"),
+        "lastVerifyResult":  doc.get("last_verify_result"),
+        "lastVerifiedBy":    doc.get("last_verified_by"),
+    }

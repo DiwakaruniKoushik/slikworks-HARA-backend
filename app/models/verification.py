@@ -75,12 +75,15 @@ class Stage3VerifyRequest(BaseModel):
 
 
 class Stage3Details(BaseModel):
-    assumptions_loaded:    int  = Field(0, serialization_alias="assumptionsLoaded")
-    violations_detected:   int  = Field(0, serialization_alias="violationsDetected")
-    fields_corrected:      int  = Field(0, serialization_alias="fieldsCorrected")
-    asils_recomputed:      int  = Field(0, serialization_alias="asilsRecomputed")
-    rows_marked_na:        int  = Field(0, serialization_alias="rowsMarkedNa")
-    skipped_no_assumptions: bool = Field(False, serialization_alias="skippedNoAssumptions")
+    assumptions_loaded:      int       = Field(0, serialization_alias="assumptionsLoaded")
+    violations_detected:     int       = Field(0, serialization_alias="violationsDetected")
+    fields_corrected:        int       = Field(0, serialization_alias="fieldsCorrected")
+    asils_recomputed:        int       = Field(0, serialization_alias="asilsRecomputed")
+    rows_marked_na:          int       = Field(0, serialization_alias="rowsMarkedNa")
+    na_blocked:              int       = Field(0, serialization_alias="naBlocked")
+    na_blocked_reasons:      List[str] = Field(default_factory=list, serialization_alias="naBlockedReasons")
+    flagged_assumption_ids:  List[str] = Field(default_factory=list, serialization_alias="flaggedAssumptionIds")
+    skipped_no_assumptions:  bool      = Field(False, serialization_alias="skippedNoAssumptions")
 
     model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
 

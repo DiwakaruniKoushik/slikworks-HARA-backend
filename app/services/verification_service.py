@@ -11,6 +11,13 @@ Stage 1 — Data Integrity:
        (b) Create rows for every (hazard, scenario) pair in the mappings that
            has no assessment yet
 
+Stage 3 — Assumption Compliance:
+    SAFETY: Stage 3 will NEVER auto-mark rows as not_applicable. If the LLM
+    thinks a row is incompatible with an assumption, the patch is blocked and
+    counted as `na_blocked`. The user sees a warning to review their assumptions
+    and re-generate. This prevents nonsensical or overly broad assumptions from
+    wiping all generated data.
+
 ISO 26262 only. SOTIF flows do not call this endpoint.
 
 IMPORTANT NOTE ON ID FORMATS — they are NOT the same across collections:
@@ -135,12 +142,6 @@ class VerificationService:
     # ── Sub-check 1: Deduplicate hazards by user-facing hazard_id ─────────────
 
     async def _dedupe_hazards(self, hara_study_id: str) -> int:
-        """
-        Group HaraHazard docs by their user-facing `hazard_id` (e.g. "H-1").
-        Keep the oldest of each group, delete the rest.
-        Cascade: delete the mapping (which keys on hazard's mongo _id) and the
-        risk assessments (which key on the user-facing hazard_id).
-        """
         docs = await self.hazards_col.find(
             {"hara_study_id": hara_study_id}
         ).sort("created_at", 1).to_list(length=None)
@@ -153,17 +154,7 @@ class VerificationService:
             groups[user_id].append(d)
 
         dup_mongo_ids: list[ObjectId] = []
-        # We delete the mapping document by the duplicate's mongo _id (string),
-        # since HaraMapping.hazard_id == hazard's mongo _id.
         dup_mongo_id_strs: list[str] = []
-        # We delete assessments by the user-facing hazard_id. Since all dups in
-        # a group share the same user-facing id, only the kept hazard with that
-        # id should remain — but if its assessments survive we don't want to
-        # accidentally delete them. So we only delete assessments belonging to
-        # mongo IDs of duplicate hazards that the mapping points at. Easier path:
-        # because assessment.hazard_id stores the user-facing id, we'd delete
-        # all assessments with that user_id, then they'd be re-created by the
-        # missing-assessment sweep. That's safe — keeps integrity.
         dup_user_ids_for_cleanup: set[str] = set()
 
         for user_id, items in groups.items():
@@ -177,32 +168,18 @@ class VerificationService:
         if not dup_mongo_ids:
             return 0
 
-        # Delete the duplicate hazard documents
         result = await self.hazards_col.delete_many({"_id": {"$in": dup_mongo_ids}})
 
-        # Delete mapping documents that referenced the duplicate hazard mongo _ids.
-        # The kept hazard's mongo _id is different, so its mapping is preserved.
         await self.mappings_col.delete_many({
             "hara_study_id": hara_study_id,
             "hazard_id":     {"$in": dup_mongo_id_strs},
         })
 
-        # Don't delete assessments under the user-facing IDs blindly —
-        # the kept hazard still has the same user-facing id and may have valid
-        # assessments. Orphan sweep (sub-check 4) will clean any assessment whose
-        # scenario or hazard_id no longer exists.
         return result.deleted_count
 
     # ── Sub-check 2: Deduplicate scenarios per hazard ─────────────────────────
 
     async def _dedupe_scenarios_per_hazard(self, hara_study_id: str) -> int:
-        """
-        For each hazard's mapping, if two scenarios in operating_scenario_ids
-        share the same user-facing `operating_scenario_id`, keep the first and
-        remove the others from THIS mapping only (scenarios stay study-wide).
-        Also delete the corresponding (hazard, scenario) risk assessments,
-        keying the assessment by the hazard's user-facing id.
-        """
         mongo_to_user_hazard, _ = await self._load_hazard_lookups(hara_study_id)
 
         scenario_docs = await self.scenarios_col.find(
@@ -231,7 +208,7 @@ class VerificationService:
             for sid in os_ids:
                 user_id = os_user_id_by_oid.get(sid)
                 if not user_id:
-                    continue   # unknown scenario → caught by orphan sweep
+                    continue
                 buckets[user_id].append(sid)
 
             duplicates_to_remove: list[str] = []
@@ -254,7 +231,6 @@ class VerificationService:
                 },
             )
 
-            # Delete assessments for (this hazard's user-facing id, removed scenarios)
             if hazard_user_id:
                 await self.assessments_col.delete_many({
                     "hara_study_id": hara_study_id,
@@ -269,10 +245,6 @@ class VerificationService:
     # ── Sub-check 3: Deduplicate risk assessments by (hazard, scenario) pair ──
 
     async def _dedupe_assessments(self, hara_study_id: str) -> int:
-        """
-        Group assessments by (hazard_id, scenario_id). Keep best one of each
-        group. Preference: is_generated=True > newer updated_at.
-        """
         docs = await self.assessments_col.find(
             {"hara_study_id": hara_study_id}
         ).to_list(length=None)
@@ -304,10 +276,6 @@ class VerificationService:
     # ── Sub-check 4: Remove orphan assessments ────────────────────────────────
 
     async def _remove_orphan_assessments(self, hara_study_id: str) -> int:
-        """
-        Delete assessments whose hazard_id (user-facing) is not in any current
-        hazard, or whose scenario_id (mongo _id) is not in any current scenario.
-        """
         mongo_to_user_hazard, _ = await self._load_hazard_lookups(hara_study_id)
         valid_hazard_user_ids = {v for v in mongo_to_user_hazard.values() if v}
 
@@ -317,27 +285,38 @@ class VerificationService:
         ):
             valid_scenario_mongo_ids.add(str(d["_id"]))
 
-        result = await self.assessments_col.delete_many({
+        # ── SAFETY CHECK: count before deleting ──────────────────────────
+        total_assessments = await self.assessments_col.count_documents(
+            {"hara_study_id": hara_study_id}
+        )
+        if total_assessments == 0:
+            return 0
+
+        orphan_filter = {
             "hara_study_id": hara_study_id,
             "$or": [
                 {"hazard_id":   {"$nin": list(valid_hazard_user_ids)}},
                 {"scenario_id": {"$nin": list(valid_scenario_mongo_ids)}},
             ],
-        })
+        }
+        orphan_count = await self.assessments_col.count_documents(orphan_filter)
+
+        # If ALL assessments would be deleted, something is wrong — abort
+        if orphan_count == total_assessments and total_assessments > 0:
+            logger.warning(
+                "SAFETY: orphan sweep would delete ALL %d assessments for study=%s — "
+                "aborting (likely ID format mismatch). valid_hazard_ids=%s, valid_scenario_ids=%d",
+                total_assessments, hara_study_id,
+                valid_hazard_user_ids, len(valid_scenario_mongo_ids),
+            )
+            return 0
+
+        result = await self.assessments_col.delete_many(orphan_filter)
         return result.deleted_count
 
     # ── Sub-check 5: Fill blank hazardous events ──────────────────────────────
 
     async def _fill_blank_hazardous_events(self, hara_study_id: str) -> int:
-        """
-        Two-part fix:
-        (a) Update existing assessments whose hazardous_event is null, empty,
-            whitespace only, or just a dash character — set to "No Hazardous Event".
-        (b) Create assessments for every (hazard, scenario) pair in the mappings
-            that has no row yet. Stores the hazard's USER-FACING id in
-            assessment.hazard_id (matches what the frontend looks up).
-        Skips rows flagged not_applicable=True.
-        """
         # (a) Update existing blank rows
         blank_match = {
             "hara_study_id": hara_study_id,
@@ -365,8 +344,7 @@ class VerificationService:
             },
         )
 
-        # (b) Create missing assessments — translate mapping's hazard mongo_id
-        # to the user-facing hazard_id before inserting.
+        # (b) Create missing assessments
         mongo_to_user_hazard, _ = await self._load_hazard_lookups(hara_study_id)
 
         mappings = await self.mappings_col.find(
@@ -395,8 +373,8 @@ class VerificationService:
             new_docs = [
                 {
                     "hara_study_id":             hara_study_id,
-                    "hazard_id":                 h,   # user-facing, e.g. "H-1"
-                    "scenario_id":               s,   # mongo _id string
+                    "hazard_id":                 h,
+                    "scenario_id":               s,
                     "hazardous_event":           NO_HAZARDOUS_EVENT_TEXT,
                     "hazardous_event_rationale": NO_HAZARDOUS_EVENT_RATIONALE,
                     "is_generated":              False,
@@ -414,7 +392,6 @@ class VerificationService:
     # STAGE 2 — TEXT QUALITY
     # =========================================================================
 
-    # Fields on each document type that should be cleaned
     _HAZARD_TEXT_FIELDS = ("description",)
     _SCENARIO_TEXT_FIELDS = ("scenario", "exposure_rationale")
     _ASSESSMENT_TEXT_FIELDS = (
@@ -426,19 +403,9 @@ class VerificationService:
         "safe_state",
         "not_applicable_reason",
     )
-    # Stub rows from Stage 1 — don't grammar-check or expand abbreviations in them
     _STAGE1_STUB_VALUES = {NO_HAZARDOUS_EVENT_TEXT, NO_HAZARDOUS_EVENT_RATIONALE}
 
     async def run_stage_2(self, hara_study_id: str) -> Stage2VerifyResponse:
-        """
-        Text quality sweep — runs three passes on every text field across
-        hazards, scenarios, and risk assessments for this study:
-            A. expand abbreviations on first occurrence (per-document scope)
-            B. convert imperial units to metric
-            C. grammar / spelling fixes via LLM
-        Stub rows from Stage 1 are skipped.
-        Changes are persisted via bulk_write and recorded in change_log.
-        """
         logger.info("Stage 2 verification starting for study=%s", hara_study_id)
         details = Stage2Details()
 
@@ -446,12 +413,10 @@ class VerificationService:
         scenario_docs  = await self.scenarios_col.find({"hara_study_id": hara_study_id}).to_list(None)
         assessment_docs = await self.assessments_col.find({"hara_study_id": hara_study_id}).to_list(None)
 
-        # Per-document edit plans. Each plan: {field: new_value}
         hazard_plans: dict[Any, dict[str, str]]     = defaultdict(dict)
         scenario_plans: dict[Any, dict[str, str]]   = defaultdict(dict)
         assessment_plans: dict[Any, dict[str, str]] = defaultdict(dict)
 
-        # ── Passes A + B run synchronously per doc (cheap, deterministic) ────
         for doc in hazard_docs:
             self._apply_text_quality_passes_ab(
                 doc, self._HAZARD_TEXT_FIELDS, hazard_plans[doc["_id"]], details,
@@ -467,9 +432,8 @@ class VerificationService:
                 doc, self._ASSESSMENT_TEXT_FIELDS, assessment_plans[doc["_id"]], details,
             )
 
-        # ── Pass C: grammar — one LLM call per document, parallelized ────────
         grammar_tasks = []
-        grammar_targets: list[tuple[str, Any, dict]] = []   # (kind, _id, post-AB-fields)
+        grammar_targets: list[tuple[str, Any, dict]] = []
 
         for doc in hazard_docs:
             current = {f: hazard_plans[doc["_id"]].get(f, doc.get(f)) for f in self._HAZARD_TEXT_FIELDS}
@@ -502,12 +466,10 @@ class VerificationService:
             for field, fixed in corrections.items():
                 plan[field] = fixed
 
-        # ── Persist all edits ─────────────────────────────────────────────────
         await self._persist_stage_2_plans(
             hara_study_id, hazard_plans, scenario_plans, assessment_plans, assessment_docs,
         )
 
-        # Count unique fields touched (across A/B/C, deduped)
         details.fields_modified = (
             sum(len(p) for p in hazard_plans.values())
             + sum(len(p) for p in scenario_plans.values())
@@ -530,7 +492,6 @@ class VerificationService:
         )
 
     def _is_stage1_stub(self, doc: dict) -> bool:
-        """True if this assessment is a Stage 1 'No Hazardous Event' stub."""
         he = doc.get("hazardous_event")
         return he in self._STAGE1_STUB_VALUES
 
@@ -541,12 +502,6 @@ class VerificationService:
         plan: dict[str, str],
         details: Stage2Details,
     ) -> None:
-        """
-        Run the abbreviation expansion (A) and unit conversion (B) passes
-        on every relevant text field of `doc`. Mutates `plan` and `details`.
-        Per-document scope: an abbreviation is expanded only on its first
-        occurrence WITHIN THIS DOCUMENT.
-        """
         already_expanded: set[str] = set()
         for field in fields:
             original = doc.get(field) or ""
@@ -554,12 +509,10 @@ class VerificationService:
                 continue
             current = original
 
-            # A: abbreviations
             current, expanded = expand_abbreviations_in_text(current, already_expanded)
             if expanded:
                 details.abbreviations_expanded += len(expanded)
 
-            # B: units
             current, conv_count = convert_imperial_to_metric(current)
             if conv_count:
                 details.units_converted += conv_count
@@ -575,7 +528,6 @@ class VerificationService:
         assessment_plans: dict[Any, dict[str, str]],
         assessment_docs: list[dict],
     ) -> None:
-        """Write all collected edits in bulk and append change_log entries."""
         now = datetime.utcnow()
 
         hazard_ops = [
@@ -598,8 +550,6 @@ class VerificationService:
         if assessment_ops:
             await self.assessments_col.bulk_write(assessment_ops, ordered=False)
 
-        # Build change_log entries on the assessment docs that were edited.
-        # Skip log entries for stub-row assessments (we won't have edited them).
         existing_by_id = {d["_id"]: d for d in assessment_docs}
         for _id, plan in assessment_plans.items():
             if not plan:
@@ -618,12 +568,16 @@ class VerificationService:
             }
             await append_change_log(self.assessments_col, str(_id), entry)
 
-
     # =========================================================================
     # STAGE 3 — ASSUMPTION COMPLIANCE
+    #
+    # SAFETY: This stage will NEVER auto-mark rows as not_applicable.
+    # If the LLM thinks a row is incompatible with an assumption, the entire
+    # patch for that row is blocked. The count of blocked rows is returned as
+    # `na_blocked` so the frontend can warn the user to review their
+    # assumptions. This prevents nonsensical assumptions from wiping data.
     # =========================================================================
 
-    # Fields the LLM is allowed to modify on an assessment row
     _STAGE3_ALLOWED_FIELDS = {
         "severity",
         "severity_rationale",
@@ -643,10 +597,9 @@ class VerificationService:
         """
         Assumption-compliance sweep — for each non-stub, applicable assessment,
         ask the LLM whether it contradicts any project assumption; apply
-        conservative corrections (lower scores only, rewrite rationales,
-        or mark not_applicable for incompatible scenarios). Recomputes ASIL
-        whenever severity or controllability changes; clears safety_goal /
-        safe_state when ASIL drops to QM.
+        score/rationale corrections only. NEVER marks rows as not_applicable
+        automatically — if the LLM suggests N/A, the patch is blocked and
+        counted for the user to review.
         """
         logger.info("Stage 3 verification starting for study=%s", hara_study_id)
         details = Stage3Details()
@@ -659,6 +612,10 @@ class VerificationService:
         assumptions: list[str] = [
             (a.get("description") or "").strip()
             for a in raw_assumptions
+            if isinstance(a, dict) and (a.get("description") or "").strip()
+        ]
+        assumption_objects: list[dict] = [
+            a for a in raw_assumptions
             if isinstance(a, dict) and (a.get("description") or "").strip()
         ]
         details.assumptions_loaded = len(assumptions)
@@ -677,15 +634,14 @@ class VerificationService:
                 assessments=assessments_out,
             )
 
-        # ── Load context: hazards, scenarios, assessments ────────────────────
-        hazard_docs    = await self.hazards_col.find({"hara_study_id": hara_study_id}).to_list(None)
-        scenario_docs  = await self.scenarios_col.find({"hara_study_id": hara_study_id}).to_list(None)
+        # ── Load context ─────────────────────────────────────────────────────
+        hazard_docs     = await self.hazards_col.find({"hara_study_id": hara_study_id}).to_list(None)
+        scenario_docs   = await self.scenarios_col.find({"hara_study_id": hara_study_id}).to_list(None)
         assessment_docs = await self.assessments_col.find({"hara_study_id": hara_study_id}).to_list(None)
 
         hazard_by_user_id = {h.get("hazard_id"): h for h in hazard_docs if h.get("hazard_id")}
         scenario_by_id    = {str(s["_id"]): s for s in scenario_docs}
 
-        # Group assessments by hazard (user-facing hazard_id). Skip stubs and N/A.
         hazard_buckets: dict[str, list[dict]] = defaultdict(list)
         for a in assessment_docs:
             if self._is_stage1_stub(a) or a.get("not_applicable") is True:
@@ -721,10 +677,13 @@ class VerificationService:
 
         results = await asyncio.gather(*tasks, return_exceptions=False)
 
-        # ── Merge all patches; sanitize; apply ───────────────────────────────
+        # ── Merge patches; block N/A; apply safe changes ─────────────────────
         assessments_by_id = {str(a["_id"]): a for a in assessment_docs}
         ops: list[UpdateOne] = []
         now = datetime.utcnow()
+        na_blocked = 0
+        na_blocked_reasons: list[str] = []
+        flagged_assumption_ids: set[str] = set()
 
         for hid, patches in zip(bucket_ids, results):
             if not patches:
@@ -735,6 +694,30 @@ class VerificationService:
                     continue
                 sanitized = self._sanitize_stage3_patch(raw_patch, existing)
                 if not sanitized:
+                    continue
+
+                # ──────────────────────────────────────────────────────────
+                # SAFETY: Never auto-apply not_applicable.
+                # If the LLM wants to mark a row N/A, skip the ENTIRE patch
+                # for that row. The user should fix their assumptions instead.
+                # ──────────────────────────────────────────────────────────
+                if sanitized.get("not_applicable") is True:
+                    na_blocked += 1
+                    reason = raw_patch.get("not_applicable_reason") or raw_patch.get("violation_summary") or "No reason provided"
+                    na_blocked_reasons.append(reason)
+
+                    # Map LLM assumption indices back to assumption IDs
+                    violated_indices = raw_patch.get("violated_assumption_indices") or []
+                    for idx in violated_indices:
+                        if isinstance(idx, int) and 1 <= idx <= len(assumption_objects):
+                            a_id = assumption_objects[idx - 1].get("assumption_id")
+                            if a_id:
+                                flagged_assumption_ids.add(a_id)
+
+                    logger.info(
+                        "Stage 3: blocked N/A for assessment=%s (reason: %s, assumptions: %s)",
+                        aid, reason, violated_indices,
+                    )
                     continue
 
                 # Recompute ASIL if severity/controllability changed
@@ -750,21 +733,10 @@ class VerificationService:
                     if new_asil != existing.get("asil"):
                         sanitized["asil"] = new_asil
                         asil_changed = True
-                        # ASIL dropped to QM → clear safety goal / safe state
                         if new_asil == "QM" and existing.get("safety_goal"):
                             sanitized["safety_goal"]    = None
                             sanitized["safety_goal_id"] = None
                             sanitized["safe_state"]     = None
-
-                # If marked not_applicable, null out severity/controllability/asil/goals
-                if sanitized.get("not_applicable") is True:
-                    sanitized.setdefault("severity",                  None)
-                    sanitized.setdefault("controllability",           None)
-                    sanitized.setdefault("asil",                      None)
-                    sanitized.setdefault("safety_goal",               None)
-                    sanitized.setdefault("safety_goal_id",            None)
-                    sanitized.setdefault("safe_state",                None)
-                    details.rows_marked_na += 1
 
                 if asil_changed:
                     details.asils_recomputed += 1
@@ -772,13 +744,12 @@ class VerificationService:
                 details.violations_detected += 1
                 details.fields_corrected    += sum(
                     1 for k in sanitized
-                    if k not in ("asil", "safety_goal_id")  # don't double-count derived fields
+                    if k not in ("asil", "safety_goal_id")
                 )
 
                 sanitized["updated_at"] = now
                 ops.append(UpdateOne({"_id": existing["_id"]}, {"$set": sanitized}))
 
-                # Audit trail
                 change_entry = {
                     "id":        str(ObjectId()),
                     "timestamp": now,
@@ -791,36 +762,40 @@ class VerificationService:
                     ],
                     "note":      raw_patch.get("violation_summary"),
                 }
-                # write change_log inline (separate await per row is fine here — bounded N)
                 await append_change_log(self.assessments_col, str(existing["_id"]), change_entry)
 
         if ops:
             await self.assessments_col.bulk_write(ops, ordered=False)
+
+        # We never auto-mark N/A — track blocked count for the frontend
+        details.rows_marked_na = 0
+        details.na_blocked = na_blocked
+        details.na_blocked_reasons = na_blocked_reasons
+        details.flagged_assumption_ids = sorted(flagged_assumption_ids)
 
         total = details.fields_corrected
         fresh = await self.repo.get_by_study(hara_study_id)
         assessments_out = [self._ra_service._to_response(a) for a in fresh]
 
         logger.info(
-            "Stage 3 done study=%s violations=%d fields=%d asils=%d na=%d",
+            "Stage 3 done study=%s violations=%d fields=%d asils=%d na_blocked=%d",
             hara_study_id,
             details.violations_detected,
             details.fields_corrected,
             details.asils_recomputed,
-            details.rows_marked_na,
+            na_blocked,
         )
 
         return Stage3VerifyResponse(
             stage=3,
             name="Assumption Compliance",
-            issues_found=details.violations_detected,
+            issues_found=details.violations_detected + na_blocked,
             issues_fixed=total,
             details=details,
             assessments=assessments_out,
         )
 
     def _build_stage3_row(self, a: dict, hazard: dict, scenario: dict | None) -> dict:
-        """Compact payload for the LLM — only fields it needs to judge."""
         return {
             "id":                        str(a["_id"]),
             "hazard_id":                 a.get("hazard_id"),
@@ -841,15 +816,6 @@ class VerificationService:
         }
 
     def _sanitize_stage3_patch(self, patch: dict, existing: dict) -> dict:
-        """
-        Validate an LLM patch:
-        - Only keep allowed fields.
-        - Accept any valid enum value for severity / controllability — the
-          assumption rules the user provided drive the direction of change.
-        - Skip score changes that wouldn't actually change anything.
-        - Drop empty-string rationales.
-        Returns a cleaned patch dict (empty if nothing to apply).
-        """
         out: dict[str, object] = {}
         for key, val in patch.items():
             if key == "violation_summary":
@@ -873,7 +839,6 @@ class VerificationService:
                 if val is True:
                     out[key] = True
             else:
-                # Free-text fields: ignore empty strings / non-strings
                 if isinstance(val, str) and val.strip():
                     out[key] = val.strip()
 
@@ -887,16 +852,6 @@ class VerificationService:
     _CONTROLLABILITY_ORDER = ["C0", "C1", "C2", "C3"]
 
     async def run_stage_4(self, hara_study_id: str) -> Stage4VerifyResponse:
-        """
-        Score-consistency sweep — for every applicable assessment, cluster
-        rows by similar hazardous event (severity criterion) and similar
-        scenario (controllability criterion). Within each cluster ≥ 2, pull
-        every member's score to the cluster median (tie-broken conservative,
-        i.e. upper of two middle values). Rationales are appended with a note
-        explaining the consistency adjustment. ASIL is recomputed when a
-        score moves; safety goal / safe state cleared on QM downgrade.
-        Null scores are left untouched.
-        """
         logger.info("Stage 4 verification starting for study=%s", hara_study_id)
         details = Stage4Details()
 
@@ -907,7 +862,6 @@ class VerificationService:
         hazard_by_user_id = {h.get("hazard_id"): h for h in hazard_docs if h.get("hazard_id")}
         scenario_by_id    = {str(s["_id"]): s for s in scenario_docs}
 
-        # Build the lean payload for the LLM. Skip stub rows and N/A rows.
         eligible: list[dict] = []
         eligible_by_id: dict[str, dict] = {}
         for a in assessment_docs:
@@ -925,14 +879,12 @@ class VerificationService:
                 assessments=[self._ra_service._to_response(a) for a in fresh],
             )
 
-        # ── Single LLM call: get both clusterings ────────────────────────────
         clusters = await cluster_for_consistency(eligible)
         sev_clusters = clusters.get("severity_clusters", [])
         ctl_clusters = clusters.get("controllability_clusters", [])
         details.severity_clusters        = len(sev_clusters)
         details.controllability_clusters = len(ctl_clusters)
 
-        # ── Compute median + patches deterministically ───────────────────────
         patches: dict[str, dict[str, object]] = defaultdict(dict)
 
         for cluster in sev_clusters:
@@ -944,7 +896,6 @@ class VerificationService:
                 cluster, "controllability", self._CONTROLLABILITY_ORDER, eligible_by_id, patches,
             )
 
-        # ── Recompute ASIL where severity/controllability shifted ────────────
         for aid, patch in patches.items():
             existing = eligible_by_id[aid]
             new_sev = patch.get("severity",        existing.get("severity"))
@@ -963,7 +914,6 @@ class VerificationService:
                         patch["safety_goal_id"] = None
                         patch["safe_state"]     = None
 
-        # ── Persist + audit log ──────────────────────────────────────────────
         now = datetime.utcnow()
         ops = []
         for aid, patch in patches.items():
@@ -1020,7 +970,6 @@ class VerificationService:
         hazard_by_user_id: dict,
         scenario_by_id: dict,
     ) -> dict:
-        """Lean payload for the clustering LLM — no rationales, just signatures."""
         hazard   = hazard_by_user_id.get(a.get("hazard_id") or "") or {}
         scenario = scenario_by_id.get(a.get("scenario_id") or "") or {}
         return {
@@ -1041,13 +990,7 @@ class VerificationService:
         eligible_by_id: dict[str, dict],
         patches: dict[str, dict[str, object]],
     ) -> None:
-        """
-        Compute the cluster's median for `field` and queue patches for any
-        member whose current value differs. Tie-break = upper-middle
-        (conservative). Members with null/missing value are left alone.
-        """
         rank = {v: i for i, v in enumerate(order)}
-        # Gather only non-null current values for the median computation
         nums = []
         for aid in cluster:
             doc = eligible_by_id.get(aid)
@@ -1059,7 +1002,6 @@ class VerificationService:
         if len(nums) < 2:
             return
         nums.sort()
-        # Upper-middle index (conservative tie-break for even count)
         median_idx = len(nums) // 2
         median_value = order[nums[median_idx]]
 
@@ -1069,7 +1011,7 @@ class VerificationService:
                 continue
             current = doc.get(field)
             if current not in rank:
-                continue  # Leave null/missing values alone (per design)
+                continue
             if current == median_value:
                 continue
             patches[aid][field] = median_value
