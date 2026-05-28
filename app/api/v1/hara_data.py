@@ -175,7 +175,57 @@ async def create_scenarios_image(
         metadata={"changeType": "operating_scenario_add", "count": result.count})
     return result
     
+# =============================================================================
+# OPERATING SCENARIOS — IMPORT FROM SCENARIO GENERATION MODULE
+# =============================================================================
 
+class OsImportFromBatchRequest(BaseModel):
+    project_id: str = Field(..., alias="projectId")
+    uploaded_by: str = Field(..., alias="uploadedBy")
+    scenarios: List[OperatingScenarioCreate]
+    source_batch_id: str = Field(..., alias="sourceBatchId")
+    source_type: str = Field(..., alias="sourceType")  # "excel" | "video"
+    model_config = ConfigDict(populate_by_name=True)
+
+
+@router.post(
+    "/{hara_study_id}/operating-scenarios/import-from-batch",
+    response_model=BulkUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Import operating scenarios from a Scenario Generation batch",
+)
+async def import_scenarios_from_batch(
+    hara_study_id: str,
+    data: OsImportFromBatchRequest,
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Bulk import scenarios from an Operating Scenario batch (Excel or Video).
+    
+    Each scenario carries its media reference:
+    - Excel batches: `image` field (SVG URL from the OS backend)
+    - Video batches: `chunk_video_key` field (R2 key for inline playback)
+    
+    This is a one-time additive copy — no persistent link to the source batch.
+    """
+    svc = HaraDataService(db)
+    result = await svc.create_scenarios_bulk(
+        items=data.scenarios,
+        upload_method="scenario_import",
+        uploaded_by=data.uploaded_by,
+        project_id=data.project_id,
+        hara_study_id=hara_study_id,
+    )
+    user_email = await _get_user_email(data.uploaded_by, db)
+    await _webhook(
+        data.project_id, user_email, hara_study_id,
+        metadata={
+            "changeType": "operating_scenario_import",
+            "sourceBatchId": data.source_batch_id,
+            "sourceType": data.source_type,
+            "count": result.count,
+        },
+    )
+    return result
 
 # =============================================================================
 # OPERATING SCENARIOS — READ / UPDATE / DELETE

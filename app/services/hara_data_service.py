@@ -84,6 +84,10 @@ class HaraDataService:
             uploaded_by=doc.uploaded_by,
             created_at=doc.created_at,
             updated_at=doc.updated_at,
+            source_batch_id=doc.source_batch_id,       
+            source_type=doc.source_type,                
+            chunk_video_key=doc.chunk_video_key,
+            chunk_video_keys=getattr(doc, 'chunk_video_keys', None),        
         )
 
     def _hazard_to_response(self, doc: HaraHazardInDB) -> HaraHazardResponse:
@@ -140,6 +144,10 @@ class HaraDataService:
                 "image":                 item.image,
                 "upload_method":         upload_method,
                 "uploaded_by":           uploaded_by,
+                "source_batch_id":       item.source_batch_id,       
+                "source_type":           item.source_type,            
+                "chunk_video_key":       item.chunk_video_key,
+                "chunk_video_keys": item.chunk_video_keys,        
                 "created_at":            now,
                 "updated_at":            now,
             })

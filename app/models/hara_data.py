@@ -43,7 +43,7 @@ class PyObjectId(ObjectId):
 ExposureLevel = Literal["E0", "E1", "E2", "E3", "E4"]
 
 # How the record entered the system
-UploadMethod = Literal["manual", "excel", "hazop_import","image"]
+UploadMethod = Literal["manual", "excel", "hazop_import","image", "scenario_import"]
 
 _DB_CONFIG = ConfigDict(
     populate_by_name=True,
@@ -67,15 +67,17 @@ _RESPONSE_CONFIG = ConfigDict(
 # =============================================================================
 
 class OperatingScenarioCreate(BaseModel):
-    """Payload for a single manually-entered operating scenario."""
     operating_scenario_id: str            = Field(..., alias="operatingScenarioId")
     type:                  str
     scenario:              str
     exposure:              ExposureLevel
     exposure_rationale:    str            = Field(..., alias="exposureRationale")
-    image:                 Optional[str]  = None   # base64 or URL
+    image:                 Optional[str]  = None
+    source_batch_id:    Optional[str]  = Field(None, alias="sourceBatchId")
+    source_type:        Optional[str]  = Field(None, alias="sourceType")
+    chunk_video_key:    Optional[str]  = Field(None, alias="chunkVideoKey")
+    chunk_video_keys:   Optional[list] = Field(None, alias="chunkVideoKeys")  # NEW
     model_config = ConfigDict(populate_by_name=True)
-
 
 class OperatingScenarioBase(OperatingScenarioCreate):
     """Full scenario with study context."""
@@ -116,7 +118,11 @@ class OperatingScenarioResponse(BaseModel):
     uploaded_by:           Optional[str]  = Field(None, serialization_alias="uploadedBy")
     created_at:            datetime       = Field(..., serialization_alias="createdAt")
     updated_at:            datetime       = Field(..., serialization_alias="updatedAt")
-
+    source_batch_id: Optional[str] = Field(None, serialization_alias="sourceBatchId")
+    source_type: Optional[str] = Field(None, serialization_alias="sourceType")
+    chunk_video_key: Optional[str] = Field(None, serialization_alias="chunkVideoKey")
+    chunk_video_keys: Optional[list] = Field(None, serialization_alias="chunkVideoKeys")
+    
     model_config = ConfigDict(
         from_attributes=True,
         populate_by_name=True,
