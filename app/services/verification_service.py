@@ -38,7 +38,7 @@ import asyncio
 import logging
 from collections import defaultdict
 from datetime import datetime
-from typing import Any
+from typing import Any,  Optional
 
 from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorDatabase
@@ -65,26 +65,31 @@ from app.services.text_quality import (
     grammar_fix_batch,
 )
 from app.utils.change_tracker import append_change_log
+from app.services.acceptance_criteria_service import AcceptanceCriteriaService
+from app.utils.webhook_helper import trigger_hara_update_webhook
+
 
 logger = logging.getLogger(__name__)
 
 
 NO_HAZARDOUS_EVENT_TEXT      = "No Hazardous Event"
-NO_HAZARDOUS_EVENT_RATIONALE = (
-    "No rationale — no hazardous event was identified for this hazard / operating scenario combination."
-)
+# NO_HAZARDOUS_EVENT_RATIONALE = (
+#     "No rationale — no hazardous event was identified for this hazard / operating scenario combination."
+# )
 
 
 class VerificationService:
     def __init__(self, db: AsyncIOMotorDatabase):
-        self.db              = db
-        self.hazards_col     = db["hara_hazards"]
-        self.scenarios_col   = db["hara_operating_scenarios"]
-        self.mappings_col    = db["hara_mappings"]
-        self.assessments_col = db["hara_risk_assessments"]
+        self.db               = db
+        self.hazards_col      = db["hara_hazards"]
+        self.scenarios_col    = db["hara_operating_scenarios"]
+        self.mappings_col     = db["hara_mappings"]
+        self.assessments_col  = db["hara_risk_assessments"]
         self.vehicle_info_col = db["hara_vehicle_info"]
-        self.repo            = RiskAssessmentRepository(db)
-        self._ra_service     = RiskAssessmentService(db)
+        self.studies_col      = db["hara_studies"]
+        self.repo             = RiskAssessmentRepository(db)
+        self._ra_service      = RiskAssessmentService(db)
+        self.ac_service       = AcceptanceCriteriaService(db)
 
     # ── Stage 1 entrypoint ────────────────────────────────────────────────────
 
@@ -338,7 +343,6 @@ class VerificationService:
             {
                 "$set": {
                     "hazardous_event":           NO_HAZARDOUS_EVENT_TEXT,
-                    "hazardous_event_rationale": NO_HAZARDOUS_EVENT_RATIONALE,
                     "updated_at":                datetime.utcnow(),
                 },
             },
@@ -376,7 +380,6 @@ class VerificationService:
                     "hazard_id":                 h,
                     "scenario_id":               s,
                     "hazardous_event":           NO_HAZARDOUS_EVENT_TEXT,
-                    "hazardous_event_rationale": NO_HAZARDOUS_EVENT_RATIONALE,
                     "is_generated":              False,
                     "comments":                  [],
                     "created_at":                now,
@@ -396,14 +399,13 @@ class VerificationService:
     _SCENARIO_TEXT_FIELDS = ("scenario", "exposure_rationale")
     _ASSESSMENT_TEXT_FIELDS = (
         "hazardous_event",
-        "hazardous_event_rationale",
         "severity_rationale",
         "controllability_rationale",
         "safety_goal",
         "safe_state",
         "not_applicable_reason",
     )
-    _STAGE1_STUB_VALUES = {NO_HAZARDOUS_EVENT_TEXT, NO_HAZARDOUS_EVENT_RATIONALE}
+    _STAGE1_STUB_VALUES = {NO_HAZARDOUS_EVENT_TEXT}
 
     async def run_stage_2(self, hara_study_id: str) -> Stage2VerifyResponse:
         logger.info("Stage 2 verification starting for study=%s", hara_study_id)
@@ -569,6 +571,145 @@ class VerificationService:
             await append_change_log(self.assessments_col, str(_id), entry)
 
     # =========================================================================
+    # SOTIF HELPERS
+    # =========================================================================
+    async def _get_study_type(self, hara_study_id: str)-> str:
+        """Returns 'sotif' or 'iso26262'. Defaults to 'iso26262' if missing."""
+        doc = await self.studies_col.find_one(
+            {"_id": ObjectId(hara_study_id)},
+            {"study_type": 1},
+        )
+        
+        return (doc or {}).get("study_type", "iso26262")
+    
+    def _compute_unreasonable_risk(self, severity: str | None, controllability: str | None ) -> bool:
+        """
+        Absence of unreasonable risk is established if S = S0 OR C = C0.
+        In all other cases the hazardous event is unreasonable.
+        """
+        if not severity or not controllability:
+            return False
+        return severity != "S0" and controllability != "C0"
+    
+    async def _count_missing_crash_types(self, hara_study_id: str) -> int:
+        """SOTIF Stage 3: count applicable, non-stub assessments missing crash_type."""
+        count = await self.assessments_col.count_documents({
+            "hara_study_id":   hara_study_id,
+            "not_applicable":  {"$ne": True},
+            "hazardous_event": {"$nin": [None, "", NO_HAZARDOUS_EVENT_TEXT]},
+            "$or": [
+                {"crash_type": {"$exists": False}},
+                {"crash_type": None},
+                {"crash_type": ""},
+            ],
+        })
+        return count
+        
+    async def _detect_sotif_crash_type_mismatches(
+    self,
+    hara_study_id: str,
+    details: Stage4Details,
+    ) -> None:
+        """
+        SOTIF Stage 4: For each eligible assessment, ask LLM to predict crash_type
+        from hazardous_event. Compare to stored value:
+            - mismatch + crash_type_ai_suggested=True  → auto-correct via cascade
+            - mismatch + crash_type_ai_suggested=False → flag only
+        """
+        # Verify SOTIF + load vehicle type for the cascade
+        try:
+            await self.ac_service._validate_sotif(hara_study_id)
+        except Exception as exc:
+            logger.warning("Stage 4 SOTIF check skipped (not SOTIF): %s", exc)
+            return
+
+        vehicle_type = await self.ac_service._get_vehicle_type(hara_study_id)
+        if not vehicle_type:
+            logger.warning("Stage 4 SOTIF check skipped — no vehicle_type configured")
+            return
+
+        # Get Claude client (raises if API key missing)
+        try:
+            client = self.ac_service._get_client()
+        except Exception as exc:
+            logger.warning("Stage 4 SOTIF check skipped — Claude client unavailable: %s", exc)
+            return
+
+        # Load eligible assessments
+        docs = await self.assessments_col.find({"hara_study_id": hara_study_id}).to_list(None)
+        eligible = [
+            a for a in docs
+            if not self._is_stage1_stub(a)
+            and not a.get("not_applicable")
+            and (a.get("hazardous_event") or "").strip()
+            and a.get("crash_type")  # must have current crash_type to detect a mismatch
+        ]
+        if not eligible:
+            return
+
+        # Run LLM suggestions in parallel
+        async def _suggest(a: dict) -> tuple[dict, str | None]:
+            try:
+                sugg = await self.ac_service._suggest_crash_type(client, a)
+                return a, sugg
+            except Exception as exc:
+                logger.error("Stage 4: crash_type suggestion failed for %s: %s", a["_id"], exc)
+                return a, None
+
+        results = await asyncio.gather(*[_suggest(a) for a in eligible])
+
+        # Process mismatches
+        now = datetime.utcnow()
+        for a, suggested in results:
+            if not suggested:
+                continue
+            current = a.get("crash_type")
+            if suggested == current:
+                continue
+            
+            ai_suggested = a.get("crash_type_ai_suggested") is True
+    
+            if ai_suggested:
+                # Auto-correct via the AC service cascade (recomputes B, AH, T)
+                try:
+                    await self.ac_service.update_crash_type(
+                        assessment_id = str(a["_id"]),
+                        hara_study_id = hara_study_id,
+                        crash_type    = suggested,
+                        log_user      = "system:verify_stage_4",
+                        log_trigger   = "verify_stage_4",
+                    )
+                    details.crash_type_mismatches_corrected += 1
+                    logger.info(
+                        "Stage 4: auto-corrected crash_type for %s: %s → %s",
+                        a["_id"], current, suggested,
+                    )
+                except Exception as exc:
+                    logger.error(
+                        "Stage 4: failed to auto-correct crash_type for %s: %s",
+                        a["_id"], exc,
+                    )
+            else:
+                # Engineer set this manually — flag only
+                details.crash_type_mismatches_flagged += 1
+                change_entry = {
+                    "id":        str(ObjectId()),
+                    "timestamp": now,
+                    "user":      "system:verify_stage_4",
+                    "trigger":   "verify_stage_4",
+                    "changes":   [],
+                    "note":      (
+                        f"Crash type mismatch flagged: stored '{current}', "
+                        f"LLM suggested '{suggested}'. Engineer set manually — not auto-corrected."
+                    ),
+                }
+                await append_change_log(self.assessments_col, str(a["_id"]), change_entry)
+                logger.info(
+                    "Stage 4: flagged crash_type mismatch for %s: stored=%s, suggested=%s",
+                    a["_id"], current, suggested,
+                )
+    
+    # =========================================================================
     # STAGE 3 — ASSUMPTION COMPLIANCE
     #
     # SAFETY: This stage will NEVER auto-mark rows as not_applicable.
@@ -595,14 +736,16 @@ class VerificationService:
 
     async def run_stage_3(self, hara_study_id: str) -> Stage3VerifyResponse:
         """
-        Assumption-compliance sweep — for each non-stub, applicable assessment,
-        ask the LLM whether it contradicts any project assumption; apply
-        score/rationale corrections only. NEVER marks rows as not_applicable
-        automatically — if the LLM suggests N/A, the patch is blocked and
-        counted for the user to review.
+        Stage 3 — Assumption Compliance + (SOTIF) missing crash_type sweep.
+
+        For both study types: LLM assumption sweep when assumptions are configured.
+        For SOTIF: even when no assumptions, run the missing crash_type completeness sweep.
         """
         logger.info("Stage 3 verification starting for study=%s", hara_study_id)
         details = Stage3Details()
+
+        study_type = await self._get_study_type(hara_study_id)
+        is_sotif   = study_type == "sotif"
 
         # ── Load assumptions ─────────────────────────────────────────────────
         vehicle_info_doc = await self.vehicle_info_col.find_one(
@@ -620,21 +763,57 @@ class VerificationService:
         ]
         details.assumptions_loaded = len(assumptions)
 
+        # ── Block A: LLM assumption sweep ────────────────────────────────────
         if not assumptions:
-            logger.info("Stage 3 skipped — no assumptions configured")
             details.skipped_no_assumptions = True
-            fresh = await self.repo.get_by_study(hara_study_id)
-            assessments_out = [self._ra_service._to_response(a) for a in fresh]
-            return Stage3VerifyResponse(
-                stage=3,
-                name="Assumption Compliance",
-                issues_found=0,
-                issues_fixed=0,
-                details=details,
-                assessments=assessments_out,
+            logger.info("Stage 3 LLM sweep skipped — no assumptions configured")
+        else:
+            await self._run_stage3_assumption_sweep(
+                hara_study_id, assumptions, assumption_objects, details, is_sotif,
             )
 
-        # ── Load context ─────────────────────────────────────────────────────
+        # ── Block B: SOTIF crash_type completeness (always runs for SOTIF) ───
+        if is_sotif:
+            details.missing_crash_types = await self._count_missing_crash_types(hara_study_id)
+
+        # ── Final response ───────────────────────────────────────────────────
+        fresh = await self.repo.get_by_study(hara_study_id)
+        assessments_out = [self._ra_service._to_response(a) for a in fresh]
+
+        issues_found = (
+            details.violations_detected
+            + details.na_blocked
+            + details.missing_crash_types
+        )
+
+        logger.info(
+            "Stage 3 done study=%s type=%s violations=%d fields=%d derived=%d na_blocked=%d missing_ct=%d",
+            hara_study_id, study_type,
+            details.violations_detected,
+            details.fields_corrected,
+            details.asils_recomputed if not is_sotif else details.unreasonable_risks_recomputed,
+            details.na_blocked,
+            details.missing_crash_types,
+        )
+
+        return Stage3VerifyResponse(
+            stage=3,
+            name="Assumption Compliance",
+            issues_found=issues_found,
+            issues_fixed=details.fields_corrected,
+            details=details,
+            assessments=assessments_out,
+        )
+
+    async def _run_stage3_assumption_sweep(
+        self,
+        hara_study_id: str,
+        assumptions: list[str],
+        assumption_objects: list[dict],
+        details: Stage3Details,
+        is_sotif: bool,
+    ) -> None:
+        """Core LLM assumption sweep — shared between ISO 26262 and SOTIF."""
         hazard_docs     = await self.hazards_col.find({"hara_study_id": hara_study_id}).to_list(None)
         scenario_docs   = await self.scenarios_col.find({"hara_study_id": hara_study_id}).to_list(None)
         assessment_docs = await self.assessments_col.find({"hara_study_id": hara_study_id}).to_list(None)
@@ -651,7 +830,6 @@ class VerificationService:
                 continue
             hazard_buckets[hid].append(a)
 
-        # ── Build LLM payloads per hazard ────────────────────────────────────
         tasks = []
         bucket_ids: list[str] = []
         for hid, rows in hazard_buckets.items():
@@ -664,20 +842,10 @@ class VerificationService:
             bucket_ids.append(hid)
 
         if not tasks:
-            fresh = await self.repo.get_by_study(hara_study_id)
-            assessments_out = [self._ra_service._to_response(a) for a in fresh]
-            return Stage3VerifyResponse(
-                stage=3,
-                name="Assumption Compliance",
-                issues_found=0,
-                issues_fixed=0,
-                details=details,
-                assessments=assessments_out,
-            )
+            return
 
         results = await asyncio.gather(*tasks, return_exceptions=False)
 
-        # ── Merge patches; block N/A; apply safe changes ─────────────────────
         assessments_by_id = {str(a["_id"]): a for a in assessment_docs}
         ops: list[UpdateOne] = []
         now = datetime.utcnow()
@@ -696,55 +864,54 @@ class VerificationService:
                 if not sanitized:
                     continue
 
-                # ──────────────────────────────────────────────────────────
-                # SAFETY: Never auto-apply not_applicable.
-                # If the LLM wants to mark a row N/A, skip the ENTIRE patch
-                # for that row. The user should fix their assumptions instead.
-                # ──────────────────────────────────────────────────────────
+                # Block N/A patches
                 if sanitized.get("not_applicable") is True:
                     na_blocked += 1
-                    reason = raw_patch.get("not_applicable_reason") or raw_patch.get("violation_summary") or "No reason provided"
+                    reason = (
+                        raw_patch.get("not_applicable_reason")
+                        or raw_patch.get("violation_summary")
+                        or "No reason provided"
+                    )
                     na_blocked_reasons.append(reason)
-
-                    # Map LLM assumption indices back to assumption IDs
                     violated_indices = raw_patch.get("violated_assumption_indices") or []
                     for idx in violated_indices:
                         if isinstance(idx, int) and 1 <= idx <= len(assumption_objects):
                             a_id = assumption_objects[idx - 1].get("assumption_id")
                             if a_id:
                                 flagged_assumption_ids.add(a_id)
-
-                    logger.info(
-                        "Stage 3: blocked N/A for assessment=%s (reason: %s, assumptions: %s)",
-                        aid, reason, violated_indices,
-                    )
                     continue
 
-                # Recompute ASIL if severity/controllability changed
+                # Recompute derived risk field (ASIL vs unreasonable_risk)
                 new_sev = sanitized.get("severity",        existing.get("severity"))
                 new_ctl = sanitized.get("controllability", existing.get("controllability"))
                 exposure = existing.get("exposure")
-                asil_changed = False
-                if (
-                    ("severity" in sanitized or "controllability" in sanitized)
-                    and new_sev and new_ctl and exposure
-                ):
-                    new_asil = compute_asil(exposure, new_sev, new_ctl)
-                    if new_asil != existing.get("asil"):
-                        sanitized["asil"] = new_asil
-                        asil_changed = True
-                        if new_asil == "QM" and existing.get("safety_goal"):
-                            sanitized["safety_goal"]    = None
-                            sanitized["safety_goal_id"] = None
-                            sanitized["safe_state"]     = None
 
-                if asil_changed:
-                    details.asils_recomputed += 1
+                if "severity" in sanitized or "controllability" in sanitized:
+                    if is_sotif:
+                        if new_sev and new_ctl:
+                            new_unr = self._compute_unreasonable_risk(new_sev, new_ctl)
+                            if new_unr != existing.get("unreasonable_risk"):
+                                sanitized["unreasonable_risk"] = new_unr
+                                details.unreasonable_risks_recomputed += 1
+                                if not new_unr and existing.get("safety_goal"):
+                                    sanitized["safety_goal"]    = None
+                                    sanitized["safety_goal_id"] = None
+                                    sanitized["safe_state"]     = None
+                    else:
+                        if new_sev and new_ctl and exposure:
+                            new_asil = compute_asil(exposure, new_sev, new_ctl)
+                            if new_asil != existing.get("asil"):
+                                sanitized["asil"] = new_asil
+                                details.asils_recomputed += 1
+                                if new_asil == "QM" and existing.get("safety_goal"):
+                                    sanitized["safety_goal"]    = None
+                                    sanitized["safety_goal_id"] = None
+                                    sanitized["safe_state"]     = None
 
                 details.violations_detected += 1
                 details.fields_corrected    += sum(
                     1 for k in sanitized
-                    if k not in ("asil", "safety_goal_id")
+                    if k not in ("asil", "unreasonable_risk", "safety_goal_id")
                 )
 
                 sanitized["updated_at"] = now
@@ -767,33 +934,10 @@ class VerificationService:
         if ops:
             await self.assessments_col.bulk_write(ops, ordered=False)
 
-        # We never auto-mark N/A — track blocked count for the frontend
         details.rows_marked_na = 0
         details.na_blocked = na_blocked
         details.na_blocked_reasons = na_blocked_reasons
         details.flagged_assumption_ids = sorted(flagged_assumption_ids)
-
-        total = details.fields_corrected
-        fresh = await self.repo.get_by_study(hara_study_id)
-        assessments_out = [self._ra_service._to_response(a) for a in fresh]
-
-        logger.info(
-            "Stage 3 done study=%s violations=%d fields=%d asils=%d na_blocked=%d",
-            hara_study_id,
-            details.violations_detected,
-            details.fields_corrected,
-            details.asils_recomputed,
-            na_blocked,
-        )
-
-        return Stage3VerifyResponse(
-            stage=3,
-            name="Assumption Compliance",
-            issues_found=details.violations_detected + na_blocked,
-            issues_fixed=total,
-            details=details,
-            assessments=assessments_out,
-        )
 
     def _build_stage3_row(self, a: dict, hazard: dict, scenario: dict | None) -> dict:
         return {
@@ -805,7 +949,6 @@ class VerificationService:
             "exposure":                  a.get("exposure")           or (scenario or {}).get("exposure"),
             "exposure_rationale":        a.get("exposure_rationale") or (scenario or {}).get("exposure_rationale"),
             "hazardous_event":           a.get("hazardous_event"),
-            "hazardous_event_rationale": a.get("hazardous_event_rationale"),
             "severity":                  a.get("severity"),
             "severity_rationale":        a.get("severity_rationale"),
             "controllability":           a.get("controllability"),
@@ -852,8 +995,18 @@ class VerificationService:
     _CONTROLLABILITY_ORDER = ["C0", "C1", "C2", "C3"]
 
     async def run_stage_4(self, hara_study_id: str) -> Stage4VerifyResponse:
+        """
+        Stage 4 — Score Consistency + (SOTIF) crash type mismatch detection.
+
+        For both study types: S/C clustering and median normalization.
+        For SOTIF: derives unreasonable_risk instead of ASIL after score changes,
+        then runs LLM crash type mismatch detection.
+        """
         logger.info("Stage 4 verification starting for study=%s", hara_study_id)
         details = Stage4Details()
+
+        study_type = await self._get_study_type(hara_study_id)
+        is_sotif   = study_type == "sotif"
 
         hazard_docs     = await self.hazards_col.find({"hara_study_id": hara_study_id}).to_list(None)
         scenario_docs   = await self.scenarios_col.find({"hara_study_id": hara_study_id}).to_list(None)
@@ -872,10 +1025,16 @@ class VerificationService:
             eligible.append(self._build_stage4_row(aid, a, hazard_by_user_id, scenario_by_id))
 
         if len(eligible) < 2:
+            # Even with too few rows for clustering, SOTIF still runs crash type check
+            if is_sotif:
+                await self._detect_sotif_crash_type_mismatches(hara_study_id, details)
+
             fresh = await self.repo.get_by_study(hara_study_id)
             return Stage4VerifyResponse(
                 stage=4, name="Score Consistency",
-                issues_found=0, issues_fixed=0, details=details,
+                issues_found=details.crash_type_mismatches_corrected + details.crash_type_mismatches_flagged,
+                issues_fixed=details.crash_type_mismatches_corrected,
+                details=details,
                 assessments=[self._ra_service._to_response(a) for a in fresh],
             )
 
@@ -896,23 +1055,34 @@ class VerificationService:
                 cluster, "controllability", self._CONTROLLABILITY_ORDER, eligible_by_id, patches,
             )
 
+        # Recompute derived risk field (ASIL vs unreasonable_risk)
         for aid, patch in patches.items():
             existing = eligible_by_id[aid]
             new_sev = patch.get("severity",        existing.get("severity"))
             new_ctl = patch.get("controllability", existing.get("controllability"))
             exposure = existing.get("exposure")
-            if (
-                ("severity" in patch or "controllability" in patch)
-                and new_sev and new_ctl and exposure
-            ):
-                new_asil = compute_asil(exposure, new_sev, new_ctl)
-                if new_asil != existing.get("asil"):
-                    patch["asil"] = new_asil
-                    details.asils_recomputed += 1
-                    if new_asil == "QM" and existing.get("safety_goal"):
-                        patch["safety_goal"]    = None
-                        patch["safety_goal_id"] = None
-                        patch["safe_state"]     = None
+
+            if "severity" in patch or "controllability" in patch:
+                if is_sotif:
+                    if new_sev and new_ctl:
+                        new_unr = self._compute_unreasonable_risk(new_sev, new_ctl)
+                        if new_unr != existing.get("unreasonable_risk"):
+                            patch["unreasonable_risk"] = new_unr
+                            details.unreasonable_risks_recomputed += 1
+                            if not new_unr and existing.get("safety_goal"):
+                                patch["safety_goal"]    = None
+                                patch["safety_goal_id"] = None
+                                patch["safe_state"]     = None
+                else:
+                    if new_sev and new_ctl and exposure:
+                        new_asil = compute_asil(exposure, new_sev, new_ctl)
+                        if new_asil != existing.get("asil"):
+                            patch["asil"] = new_asil
+                            details.asils_recomputed += 1
+                            if new_asil == "QM" and existing.get("safety_goal"):
+                                patch["safety_goal"]    = None
+                                patch["safety_goal_id"] = None
+                                patch["safe_state"]     = None
 
         now = datetime.utcnow()
         ops = []
@@ -942,26 +1112,119 @@ class VerificationService:
             await self.assessments_col.bulk_write(ops, ordered=False)
 
         details.rows_with_changes = len(patches)
+
+        # SOTIF crash type mismatch detection (runs after clustering)
+        if is_sotif:
+            await self._detect_sotif_crash_type_mismatches(hara_study_id, details)
+
         fresh = await self.repo.get_by_study(hara_study_id)
         assessments_out = [self._ra_service._to_response(a) for a in fresh]
 
+        issues_found = (
+            details.rows_with_changes
+            + details.crash_type_mismatches_corrected
+            + details.crash_type_mismatches_flagged
+        )
+        issues_fixed = (
+            details.severity_corrections
+            + details.controllability_corrections
+            + details.crash_type_mismatches_corrected
+        )
+
         logger.info(
-            "Stage 4 done study=%s sev_fix=%d ctl_fix=%d asils=%d rows=%d",
-            hara_study_id,
+            "Stage 4 done study=%s type=%s sev=%d ctl=%d derived=%d rows=%d ct_corrected=%d ct_flagged=%d",
+            hara_study_id, study_type,
             details.severity_corrections,
             details.controllability_corrections,
-            details.asils_recomputed,
+            details.asils_recomputed if not is_sotif else details.unreasonable_risks_recomputed,
             details.rows_with_changes,
+            details.crash_type_mismatches_corrected,
+            details.crash_type_mismatches_flagged,
         )
 
         return Stage4VerifyResponse(
             stage=4,
             name="Score Consistency",
-            issues_found=details.rows_with_changes,
-            issues_fixed=details.severity_corrections + details.controllability_corrections,
+            issues_found=issues_found,
+            issues_fixed=issues_fixed,
             details=details,
             assessments=assessments_out,
         )
+        
+    # =========================================================================
+# ORCHESTRATOR — runs all 4 stages and persists verify state
+#
+# Internal method, no HTTP endpoint. Frontend keeps using the 4 per-stage
+# endpoints for live progress. This method is for future integration with
+# generate_all_risk_assessments, where verify runs as part of generation.
+# =========================================================================
+
+    async def run_all_stages(
+        self,
+        hara_study_id: str,
+        fire_webhooks: bool          = True,
+        project_id:    Optional[str] = None,
+        requested_by:  Optional[str] = None,
+    ) -> dict:
+        """ 
+    Runs stages 1→2→3→4 in sequence and persists verify state to hara_studies.
+
+    Writes the same fields as the frontend's `save_verify_result` endpoint, so
+    both code paths converge on identical state regardless of how verify
+    was invoked. Clears `needs_reverification` on completion.
+
+    Args:
+        hara_study_id: study to verify
+        fire_webhooks: when True, fires one combined webhook at the end.
+                       Set False if the caller (e.g. future generate_all)
+                       will fire its own combined event.
+        project_id:    required when fire_webhooks=True
+        requested_by:  user email/id; stored as last_verified_by
+
+    Returns:
+        {"stages": [s1, s2, s3, s4], "total_fixes": int}
+    """
+        logger.info("Verify orchestrator starting for study=%s", hara_study_id)
+
+        s1 = await self.run_stage_1(hara_study_id)
+        s2 = await self.run_stage_2(hara_study_id)
+        s3 = await self.run_stage_3(hara_study_id)
+        s4 = await self.run_stage_4(hara_study_id)
+
+        stages = [s1, s2, s3, s4]
+        total_fixes = sum(s.issues_fixed for s in stages)
+
+        # Persist verify state — matches save_verify_result endpoint schema
+        now_iso = datetime.utcnow().isoformat()
+        await self.studies_col.update_one(
+            {"_id": ObjectId(hara_study_id)},
+            {"$set": {
+                "last_verified_at":   now_iso,
+                "last_verified_by":   requested_by or "system",
+                "last_verify_result": {
+                    "stages":      [s.model_dump(by_alias=True) for s in stages],
+                    "total_fixes": total_fixes,
+                },
+                "needs_reverification": False,
+                "updated_at":           now_iso,
+            }},
+        )
+
+        if fire_webhooks and project_id and requested_by:
+            await trigger_hara_update_webhook(
+                project_id  = project_id,
+                user_email  = requested_by,
+                update_type = "risk_assessment",
+                hara_id     = hara_study_id,
+                metadata    = {"changeType": "verify_all", "fixed": total_fixes},
+            )
+
+        logger.info(
+            "Verify orchestrator done study=%s total_fixed=%d",
+            hara_study_id, total_fixes,
+        )
+
+        return {"stages": stages, "total_fixes": total_fixes}
 
     def _build_stage4_row(
         self,

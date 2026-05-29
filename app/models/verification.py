@@ -84,6 +84,9 @@ class Stage3Details(BaseModel):
     na_blocked_reasons:      List[str] = Field(default_factory=list, serialization_alias="naBlockedReasons")
     flagged_assumption_ids:  List[str] = Field(default_factory=list, serialization_alias="flaggedAssumptionIds")
     skipped_no_assumptions:  bool      = Field(False, serialization_alias="skippedNoAssumptions")
+    #------- SOTIF additions ---------
+    missing_crash_types:     int       = Field(False, serialization_alias="missingCrashTypes")
+    unreasonable_risks_recomputed: int = Field(0, serialization_alias="unreasonableRisksRecomputed")
 
     model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
 
@@ -117,7 +120,11 @@ class Stage4Details(BaseModel):
     severity_clusters:           int = Field(0, serialization_alias="severityClusters")
     controllability_clusters:    int = Field(0, serialization_alias="controllabilityClusters")
     rows_with_changes:           int = Field(0, serialization_alias="rowsWithChanges")
-
+    #------- SOTIF additions ---------
+    crash_type_mismatches_corrected: int = Field(0, serialization_alias="crashTypeMismatchesCorrected")
+    crash_type_mismatches_flagged:   int = Field(0, serialization_alias="crashTypeMismatchesFlagged")
+    unreasonable_risks_recomputed:   int = Field(0, serialization_alias="unreasonableRisksRecomputed")
+    
     model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
 
 

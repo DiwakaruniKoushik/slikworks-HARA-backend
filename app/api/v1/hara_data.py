@@ -28,6 +28,7 @@ from app.models.hara_data import (
 from app.services.hara_data_service import HaraDataService
 from app.utils.webhook_helper import trigger_hara_update_webhook
 from app.services.hara_image_processor import HaraImageProcessor
+from app.utils.hara_invalidate import invalidate_verification
 router = APIRouter()
 
 
@@ -90,6 +91,7 @@ async def create_scenarios_manual(
         hara_study_id=hara_study_id,
     )
     user_email = await _get_user_email(data.uploaded_by, db)
+    await invalidate_verification(db, hara_study_id)
     await _webhook(data.project_id, user_email, hara_study_id,
                    metadata={"changeType": "operating_scenario_add", "count": result.count})
     return result
@@ -124,6 +126,7 @@ async def create_scenarios_excel(
         hara_study_id=hara_study_id,
     )
     user_email = await _get_user_email(uploaded_by, db)
+    await invalidate_verification(db, hara_study_id)
     await _webhook(project_id, user_email, hara_study_id,
                    metadata={"changeType": "operating_scenario_add", "count": result.count})
     return result
@@ -171,6 +174,7 @@ async def create_scenarios_image(
         hara_study_id=hara_study_id,
     )
     user_email = await _get_user_email(uploaded_by, db)
+    await invalidate_verification(db, hara_study_id)
     await _webhook(project_id, user_email, hara_study_id,
         metadata={"changeType": "operating_scenario_add", "count": result.count})
     return result
@@ -216,6 +220,7 @@ async def import_scenarios_from_batch(
         hara_study_id=hara_study_id,
     )
     user_email = await _get_user_email(data.uploaded_by, db)
+    await invalidate_verification(db, hara_study_id)
     await _webhook(
         data.project_id, user_email, hara_study_id,
         metadata={
@@ -272,7 +277,7 @@ async def update_scenario(
                 f"[ASIL] Recomputed ASIL for {updated_count} assessment(s) "
                 f"after exposure change on scenario {scenario_id} → {data.exposure}"
             )
- 
+    await invalidate_verification(db, hara_study_id)
     if doc:
         await _webhook(doc.project_id, updated_by, hara_study_id,
                        metadata={"changeType": "operating_scenario_edit", "scenarioId": scenario_id})
@@ -290,6 +295,7 @@ async def delete_seeded_scenarios(
         "hara_study_id": hara_study_id,
         "upload_method": "manual",
     })
+    await invalidate_verification(db, hara_study_id)
     return {"deleted": result.deleted_count}
 
 @router.delete(
@@ -305,6 +311,7 @@ async def delete_scenario(
     svc    = HaraDataService(db)
     doc    = await svc.os_repo.get_by_id(scenario_id)
     result = await svc.delete_scenario(scenario_id, hara_study_id)
+    await invalidate_verification(db, hara_study_id)
     if doc:
         await _webhook(doc.project_id, updated_by, hara_study_id,
                        metadata={"changeType": "operating_scenario_delete", "scenarioId": scenario_id})
@@ -333,6 +340,7 @@ async def import_hazards_from_hazop(
     result = await svc.import_hazards_from_hazop(data)
 
     user_email = await _get_user_email(data.uploaded_by, db)
+    await invalidate_verification(db, hara_study_id)
     await _webhook(data.project_id, user_email, hara_study_id,
                    metadata={"changeType": "hazard_hazop_import", "sourceHazopStudyId": data.source_hazop_study_id, "count": result.count})
     return result
@@ -437,6 +445,7 @@ async def update_hazard(
 ):
     svc    = HaraDataService(db)
     result = await svc.update_hazard(hazard_object_id, data)
+    await invalidate_verification(db, hara_study_id)
     await _webhook(result.project_id, updated_by, hara_study_id,
                    metadata={"changeType": "hazard_edit", "hazardId": hazard_object_id})
     return result
@@ -455,6 +464,7 @@ async def delete_hazard(
     svc    = HaraDataService(db)
     doc    = await svc.hazard_repo.get_by_id(hazard_object_id)
     result = await svc.delete_hazard(hazard_object_id, hara_study_id)
+    await invalidate_verification(db, hara_study_id)
     if doc:
         await _webhook(doc.project_id, updated_by, hara_study_id,
                        metadata={"changeType": "hazard_delete", "hazardId": hazard_object_id})

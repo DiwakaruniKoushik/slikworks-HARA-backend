@@ -307,6 +307,8 @@ class AcceptanceCriteriaService:
         assessment_id: str,
         hara_study_id: str,
         crash_type:    str,
+        log_user: str = "manual_edit",
+        log_trigger: str = "ac_crash_type_change",
     ) -> dict:
         await self._validate_sotif(hara_study_id)
 
@@ -351,7 +353,7 @@ class AcceptanceCriteriaService:
         log_entry = build_change_entry(
             assessment,
             {"crash_type": crash_type, "ac": new_ac},
-            "manual_edit", "ac_crash_type_change",
+            log_user, log_trigger,
         )
         if log_entry:
             await append_change_log(self.ra_col, assessment_id, log_entry)

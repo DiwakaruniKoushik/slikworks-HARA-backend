@@ -359,7 +359,6 @@ updated. Allowed fields:
     controllability           (C0|C1|C2|C3)
     controllability_rationale (string — must reference the assumption)
     hazardous_event           (string)
-    hazardous_event_rationale (string)
     not_applicable            (true — mark only when incompatible)
     not_applicable_reason     (string — must cite the assumption)
     violation_summary         (string — one sentence: which assumption was violated and how)

@@ -1,6 +1,8 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from typing import Optional
+from bson import ObjectId
+from datetime import datetime
 
 from app.deps import get_db, get_mongo_user_id
 from app.models.vehicle_info import (
@@ -9,10 +11,9 @@ from app.models.vehicle_info import (
 )
 from app.services.vehicle_info_service import VehicleInfoService
 from app.utils.webhook_helper import trigger_hara_update_webhook
+from app.utils.hara_invalidate import invalidate_verification
 
 router = APIRouter()
-
-
 # =============================================================================
 # VEHICLE INFO
 # =============================================================================
@@ -38,7 +39,7 @@ async def upsert_vehicle_info(
         update_type = "vehicle_information",
         hara_id     = hara_study_id,
     )
-
+    await invalidate_verification(db, hara_study_id)
     return result
 
 
@@ -80,7 +81,7 @@ async def add_assumption(
         update_type = "vehicle_information",
         hara_id     = hara_study_id,
     )
-
+    await invalidate_verification(db, hara_study_id)
     return result
 
 
@@ -106,7 +107,7 @@ async def update_assumption(
         update_type = "vehicle_information",
         hara_id     = hara_study_id,
     )
-
+    await invalidate_verification(db, hara_study_id)
     return result
 
 
@@ -131,7 +132,7 @@ async def delete_assumption(
         update_type = "vehicle_information",
         hara_id     = hara_study_id,
     )
-
+    await invalidate_verification(db, hara_study_id)
     return result
 
 from pydantic import BaseModel as _BaseModel

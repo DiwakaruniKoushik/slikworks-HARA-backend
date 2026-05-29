@@ -203,6 +203,8 @@ async def get_hara_study(
         "version":     hara.get("version", 1),
         "createdAt":   hara["created_at"],
         "updatedAt":   hara["updated_at"],
+        "lastVerifiedAt": hara.get("last_verified_at"),
+        "needsReverification": hara.get("needs_reverification", False),
     }
 
 
@@ -292,20 +294,21 @@ async def save_verify_result(
     if not await db.hara_studies.find_one({"_id": ObjectId(hara_id)}):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="HARA study not found")
 
+    now_iso = datetime.utcnow().isoformat()
     await db.hara_studies.update_one(
         {"_id": ObjectId(hara_id)},
         {"$set": {
-            "last_verified_at":     datetime.utcnow().isoformat(),
+            "last_verified_at":     now_iso,
             "last_verify_result":   {
                 "stages":      data.stages,
                 "total_fixes": data.total_fixes,
             },
             "last_verified_by":     data.requested_by,
-            "updated_at":           datetime.utcnow().isoformat(),
+            "needs_reverification": False,           # NEW — verify cleared the stale flag
+            "updated_at":           now_iso,
         }},
     )
     return {"success": True}
-
 
 @router.get("/hara/{hara_id}/verify-result")
 async def get_verify_result(
@@ -314,13 +317,19 @@ async def get_verify_result(
 ):
     doc = await db.hara_studies.find_one(
         {"_id": ObjectId(hara_id)},
-        {"last_verified_at": 1, "last_verify_result": 1, "last_verified_by": 1},
+        {
+            "last_verified_at":     1,
+            "last_verify_result":   1,
+            "last_verified_by":     1,
+            "needs_reverification": 1,
+        },
     )
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="HARA study not found")
 
     return {
-        "lastVerifiedAt":    doc.get("last_verified_at"),
-        "lastVerifyResult":  doc.get("last_verify_result"),
-        "lastVerifiedBy":    doc.get("last_verified_by"),
+        "lastVerifiedAt":      doc.get("last_verified_at"),
+        "lastVerifyResult":    doc.get("last_verify_result"),
+        "lastVerifiedBy":      doc.get("last_verified_by"),
+        "needsReverification": doc.get("needs_reverification", False),   # NEW
     }

@@ -20,6 +20,7 @@ from app.models.hara_mappings import (
 from app.repos.hara_mapping_repo import HaraMappingRepository
 from app.utils.webhook_helper import trigger_hara_update_webhook
 from app.services.hara_locks import hazard_lock_manager
+from app.utils.hara_invalidate import invalidate_verification
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -911,6 +912,7 @@ async def upsert_mapping(
         })
 
     user_email = await _get_user_email(data.updated_by, db)
+    await invalidate_verification(db, hara_study_id)
     await _webhook(
         project_id=data.project_id,
         user_email=user_email,
@@ -949,6 +951,7 @@ async def delete_mapping(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping not found")
 
     user_email = await _get_user_email(updated_by, db)
+    await invalidate_verification(db, hara_study_id)
     await _webhook(
         project_id=project_id,
         user_email=user_email,
