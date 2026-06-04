@@ -28,6 +28,7 @@ from app.models.risk_assessment import (
     compute_asil,
     compute_unreasonable_risk,
     compute_plr,
+    clamp_iso12100_severity,
 )
 from app.repos.risk_assessment_repo import RiskAssessmentRepository
 from app.services.acceptance_criteria_service import AcceptanceCriteriaService
@@ -519,6 +520,8 @@ Severity of harm (ISO 13849-1):
 S1 = slight injury, normally reversible (e.g. bruise, minor laceration, recoverable).
 S2 = serious injury, normally irreversible, including death (e.g. amputation, crushing, fatal).
 Choose S2 whenever the credible worst-case outcome is irreversible or fatal.
+Use ONLY S1 or S2 — this is a two-level machinery scale. NEVER output S0, S3, or any
+other ISO 26262 four-level value; map fatal outcomes to S2 and slight/reversible ones to S1.
 
 Possibility of avoiding or limiting harm (ISO 13849-1):
 P1 = possible under specific conditions (slow onset, hazard is recognisable, room/time to withdraw, trained operator).
@@ -1043,7 +1046,7 @@ class RiskAssessmentService:
                 hara_study_id=hara_study_id, hazard_id=hazard_id, scenario_id=scenario_id, **changes,
             )))
 
-        s   = ai_data.get("severity")
+        s   = clamp_iso12100_severity(ai_data.get("severity"))   # 2-level S1/S2 only
         p   = ai_data.get("possibility_of_avoidance")
         plr = compute_plr(s, frequency, p)   # frequency is the user-provided task input
 

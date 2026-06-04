@@ -44,7 +44,7 @@ from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pymongo import UpdateOne
 
-from app.models.risk_assessment import compute_asil, compute_plr
+from app.models.risk_assessment import compute_asil, compute_plr, clamp_iso12100_severity
 from app.models.verification import (
     Stage1Details,
     Stage1VerifyResponse,
@@ -890,6 +890,17 @@ class VerificationService:
                                 flagged_assumption_ids.add(a_id)
                     continue
 
+                # ISO 12100 uses a 2-level severity scale — clamp any S0/S3 the
+                # LLM suggested onto S1/S2 before it is written.
+                if is_iso12100 and "severity" in sanitized:
+                    clamped = clamp_iso12100_severity(sanitized["severity"])
+                    if clamped:
+                        sanitized["severity"] = clamped
+                    else:
+                        sanitized.pop("severity", None)
+                    if not sanitized:
+                        continue
+
                 # Recompute derived risk field (ASIL vs unreasonable_risk)
                 new_sev = sanitized.get("severity",        existing.get("severity"))
                 new_ctl = sanitized.get("controllability", existing.get("controllability"))
@@ -1097,12 +1108,16 @@ class VerificationService:
                                 patch["safety_goal_id"] = None
                                 patch["safe_state"]     = None
                 elif is_iso12100:
-                    # Re-derive PLr after a severity normalization. Frequency and
-                    # possibility are taken from the existing row (not clustered in v1).
+                    # ISO 12100: clamp the normalized severity onto the 2-level
+                    # scale (S1/S2), then re-derive PLr. Frequency and possibility
+                    # come from the existing row (not clustered in v1).
+                    sev = clamp_iso12100_severity(new_sev)
+                    if sev and "severity" in patch and patch["severity"] != sev:
+                        patch["severity"] = sev
                     new_poss = existing.get("possibility_of_avoidance")
                     freq     = existing.get("frequency")
-                    if new_sev and freq and new_poss:
-                        new_plr = compute_plr(new_sev, freq, new_poss)
+                    if sev and freq and new_poss:
+                        new_plr = compute_plr(sev, freq, new_poss)
                         if new_plr != existing.get("plr"):
                             patch["plr"] = new_plr
                             details.plrs_recomputed += 1

@@ -128,6 +128,23 @@ def compute_plr(
     return _PLR_MATRIX.get((severity, frequency, possibility))
 
 
+# ISO 12100 / ISO 13849-1 uses a TWO-level severity scale (S1, S2) — unlike the
+# four-level ISO 26262 scale (S0–S3) the shared `severity` field is typed for.
+# The LLM is prompted for S1/S2 but can still emit S0/S3; clamp it onto the
+# 2-level scale so a machinery study never stores an out-of-range severity:
+#   S0 (no injury)  → S1 (floor)
+#   S3 (fatal)      → S2 (ISO 13849-1 S2 = "serious to fatal" already covers death)
+_ISO12100_SEVERITY_MAP: dict[str, str] = {"S0": "S1", "S1": "S1", "S2": "S2", "S3": "S2"}
+
+
+def clamp_iso12100_severity(severity: Optional[str]) -> Optional[str]:
+    """Coerce a severity value onto the ISO 13849-1 two-level scale (S1/S2).
+    Returns None for missing or unrecognised input so PLr stays uncomputed."""
+    if not severity:
+        return None
+    return _ISO12100_SEVERITY_MAP.get(severity)
+
+
 # ── Comment models ────────────────────────────────────────────────────────────
 
 class RiskAssessmentCommentBase(BaseModel):
