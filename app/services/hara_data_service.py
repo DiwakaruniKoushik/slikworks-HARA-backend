@@ -52,6 +52,24 @@ _OS_COLUMN_MAP: Dict[str, str] = {
     "image":                 "image",
 }
 
+# ISO 12100 lifecycle/task columns → operating-scenario fields
+# (Task Type → type, Task → scenario; frequency replaces exposure).
+_LIFECYCLE_COLUMN_MAP: Dict[str, str] = {
+    "id":                    "operating_scenario_id",
+    "task_id":               "operating_scenario_id",
+    "taskid":                "operating_scenario_id",
+    "operating_scenario_id": "operating_scenario_id",
+    "task_type":             "type",
+    "tasktype":              "type",
+    "type":                  "type",
+    "task":                  "scenario",
+    "scenario":              "scenario",
+    "frequency":             "frequency",
+    "frequency_rationale":   "frequency_rationale",
+    "frequencyrationale":    "frequency_rationale",
+    "rationale":             "frequency_rationale",
+}
+
 
 def _normalise_columns(df: pd.DataFrame, col_map: Dict[str, str]) -> pd.DataFrame:
     df.columns = [c.strip().lower().replace(" ", "_") for c in df.columns]
@@ -79,6 +97,8 @@ class HaraDataService:
             scenario=doc.scenario,
             exposure=doc.exposure,
             exposure_rationale=doc.exposure_rationale,
+            frequency=doc.frequency,
+            frequency_rationale=doc.frequency_rationale,
             image=doc.image,
             upload_method=doc.upload_method,
             uploaded_by=doc.uploaded_by,
@@ -130,6 +150,24 @@ class HaraDataService:
         project_id: str,
         hara_study_id: str,
     ) -> BulkUploadResponse:
+        # Enforce the required risk axis per standard: ISO 12100 lifecycle tasks
+        # require `frequency`; ISO 26262 / SOTIF scenarios require `exposure`.
+        # (The model allows both null so the collection can hold either shape —
+        # enforcement lives here, at the write boundary.)
+        study = await self.db.hara_studies.find_one({"_id": ObjectId(hara_study_id)})
+        is_iso12100 = (study or {}).get("study_type", "iso26262") == "iso12100"
+        for _idx, _item in enumerate(items):
+            if is_iso12100 and not _item.frequency:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Lifecycle task #{_idx + 1} ({_item.operating_scenario_id}) is missing frequency (F1/F2).",
+                )
+            if not is_iso12100 and not _item.exposure:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Operating scenario #{_idx + 1} ({_item.operating_scenario_id}) is missing exposure (E0-E4).",
+                )
+
         docs: List[dict] = []
         now = datetime.utcnow()
         for item in items:
@@ -141,6 +179,8 @@ class HaraDataService:
                 "scenario":              item.scenario,
                 "exposure":              item.exposure,
                 "exposure_rationale":    item.exposure_rationale,
+                "frequency":             item.frequency,
+                "frequency_rationale":   item.frequency_rationale,
                 "image":                 item.image,
                 "upload_method":         upload_method,
                 "uploaded_by":           uploaded_by,
@@ -210,6 +250,65 @@ class HaraDataService:
         if errors:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail={"message": "Excel validation failed", "errors": errors})
 
+        if not items:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Excel file contained no valid rows after parsing.")
+
+        return items
+
+    # =========================================================================
+    # LIFECYCLE / TASKS (ISO 12100) — EXCEL UPLOAD
+    # Stored in the same operating-scenarios collection; Task Type → type,
+    # Task → scenario, plus frequency (F1/F2). Exposure is left null.
+    # =========================================================================
+
+    async def parse_lifecycle_tasks_excel(self, file_bytes: bytes) -> List[OperatingScenarioCreate]:
+        try:
+            df = pd.read_excel(io.BytesIO(file_bytes))
+        except Exception as e:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Could not read Excel file: {e}")
+
+        df = _normalise_columns(df, _LIFECYCLE_COLUMN_MAP)
+        df.dropna(how="all", inplace=True)
+
+        required = {"operating_scenario_id", "type", "scenario", "frequency"}
+        missing  = required - set(df.columns)
+        if missing:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Excel is missing required columns: {sorted(missing)} (expected: id, task_type, task, frequency, frequency_rationale).",
+            )
+
+        items: List[OperatingScenarioCreate] = []
+        errors: List[str] = []
+
+        for idx, row in df.iterrows():
+            row_num = idx + 2
+            for col in ("operating_scenario_id", "type", "scenario"):
+                if pd.isna(row.get(col)) or str(row.get(col, "")).strip() == "":
+                    errors.append(f"Row {row_num}: '{col}' is empty")
+
+            freq_raw = str(row.get("frequency", "")).strip().upper()
+            if freq_raw not in {"F1", "F2"}:
+                errors.append(f"Row {row_num}: frequency '{freq_raw}' is invalid. Must be F1 or F2")
+                continue
+
+            if errors:
+                continue
+
+            rationale = row.get("frequency_rationale")
+            has_rationale = "frequency_rationale" in df.columns and rationale is not None and not pd.isna(rationale)
+            items.append(
+                OperatingScenarioCreate(
+                    operatingScenarioId=str(row["operating_scenario_id"]).strip(),
+                    type=str(row["type"]).strip(),
+                    scenario=str(row["scenario"]).strip(),
+                    frequency=freq_raw,  # type: ignore[arg-type]
+                    frequencyRationale=str(rationale).strip() if has_rationale else None,
+                )
+            )
+
+        if errors:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail={"message": "Excel validation failed", "errors": errors})
         if not items:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Excel file contained no valid rows after parsing.")
 

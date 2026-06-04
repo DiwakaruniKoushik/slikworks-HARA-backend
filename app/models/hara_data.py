@@ -42,8 +42,11 @@ class PyObjectId(ObjectId):
 # ISO 26262 exposure levels for operating scenarios
 ExposureLevel = Literal["E0", "E1", "E2", "E3", "E4"]
 
+# ISO 12100 frequency/duration of exposure for lifecycle tasks
+FrequencyLevel = Literal["F1", "F2"]
+
 # How the record entered the system
-UploadMethod = Literal["manual", "excel", "hazop_import","image", "scenario_import"]
+UploadMethod = Literal["manual", "excel", "hazop_import", "image", "scenario_import", "lifecycle_excel", "lifecycle_image"]
 
 _DB_CONFIG = ConfigDict(
     populate_by_name=True,
@@ -68,10 +71,16 @@ _RESPONSE_CONFIG = ConfigDict(
 
 class OperatingScenarioCreate(BaseModel):
     operating_scenario_id: str            = Field(..., alias="operatingScenarioId")
-    type:                  str
-    scenario:              str
-    exposure:              ExposureLevel
-    exposure_rationale:    str            = Field(..., alias="exposureRationale")
+    type:                  str            # ISO 12100: reused as "Task Type"
+    scenario:              str            # ISO 12100: reused as "Task"
+    # ISO 26262 / SOTIF exposure — Optional so ISO 12100 lifecycle tasks (which
+    # use frequency instead) can omit it. Presence is enforced per study_type at
+    # the service/route layer for iso26262/sotif (see create_scenarios_bulk).
+    exposure:              Optional[ExposureLevel] = None
+    exposure_rationale:    Optional[str]  = Field(None, alias="exposureRationale")
+    # ISO 12100 lifecycle/task fields (only frequency is genuinely new)
+    frequency:             Optional[FrequencyLevel] = None
+    frequency_rationale:   Optional[str]  = Field(None, alias="frequencyRationale")
     image:                 Optional[str]  = None
     source_batch_id:    Optional[str]  = Field(None, alias="sourceBatchId")
     source_type:        Optional[str]  = Field(None, alias="sourceType")
@@ -91,6 +100,8 @@ class OperatingScenarioUpdate(BaseModel):
     scenario:              Optional[str]           = None
     exposure:              Optional[ExposureLevel] = None
     exposure_rationale:    Optional[str]           = Field(None, alias="exposureRationale")
+    frequency:             Optional[FrequencyLevel] = None
+    frequency_rationale:   Optional[str]           = Field(None, alias="frequencyRationale")
     image:                 Optional[str]           = None
     model_config = ConfigDict(populate_by_name=True)
 
@@ -111,8 +122,10 @@ class OperatingScenarioResponse(BaseModel):
     operating_scenario_id: str            = Field(..., serialization_alias="operatingScenarioId")
     type:                  str
     scenario:              str
-    exposure:              str
-    exposure_rationale:    str            = Field(..., serialization_alias="exposureRationale")
+    exposure:              Optional[str]  = None
+    exposure_rationale:    Optional[str]  = Field(None, serialization_alias="exposureRationale")
+    frequency:             Optional[str]  = None
+    frequency_rationale:   Optional[str]  = Field(None, serialization_alias="frequencyRationale")
     image:                 Optional[str]  = None
     upload_method:         str            = Field(..., serialization_alias="uploadMethod")
     uploaded_by:           Optional[str]  = Field(None, serialization_alias="uploadedBy")

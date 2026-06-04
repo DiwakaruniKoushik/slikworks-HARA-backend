@@ -39,6 +39,13 @@ ControllabilityLevel = Literal["C0", "C1", "C2", "C3"]
 ASILLevel            = Literal["QM", "ASIL A", "ASIL B", "ASIL C", "ASIL D"]
 AssessmentStatus     = Literal["in_progress", "in_review", "completed"]
 
+# ISO 12100 (machinery safety) — ISO 13849-1 risk-graph axes.
+# Severity reuses SeverityLevel ("S1"/"S2"). PLr (the graded output) is stored
+# as a free string because the authoritative S/F/P→PLr labels come from a
+# user-supplied matrix (default labels: PLa..PLe).
+FrequencyLevel       = Literal["F1", "F2"]   # frequency/duration of exposure
+PossibilityLevel     = Literal["P1", "P2"]   # possibility of avoiding harm
+
 
 # ── ASIL computation (ISO 26262 only) ────────────────────────────────────────
 
@@ -82,6 +89,43 @@ def compute_unreasonable_risk(
     if severity is None or controllability is None:
         return None
     return severity != "S0" and controllability != "C0"
+
+
+# ── PLr computation (ISO 12100 / ISO 13849-1 risk graph — machinery only) ─────
+#
+# Authoritative 8-cell S×F×P → PLr matrix, per the user-supplied ISO 13849-1
+# risk graph:
+#   S = severity (S1 slight / S2 serious-to-fatal),
+#   F = frequency/duration of exposure (F1 seldom / F2 frequent-continuous),
+#   P = possibility of avoiding harm (P1 possible / P2 scarcely possible).
+#
+#        S1·F1·P1→PLa   S1·F1·P2→PLb   S1·F2·P1→PLb   S1·F2·P2→PLc
+#        S2·F1·P1→PLc   S2·F1·P2→PLd   S2·F2·P1→PLd   S2·F2·P2→PLe
+#
+# compute_plr and the Stage-3/4 verification recompute both read from this single
+# dict, so one edit propagates everywhere.
+
+_PLR_MATRIX: dict[tuple[str, str, str], str] = {
+    ("S1", "F1", "P1"): "PLa", ("S1", "F1", "P2"): "PLb",
+    ("S1", "F2", "P1"): "PLb", ("S1", "F2", "P2"): "PLc",
+    ("S2", "F1", "P1"): "PLc", ("S2", "F1", "P2"): "PLd",
+    ("S2", "F2", "P1"): "PLd", ("S2", "F2", "P2"): "PLe",
+}
+
+
+def compute_plr(
+    severity: Optional[SeverityLevel],
+    frequency: Optional[FrequencyLevel],
+    possibility: Optional[PossibilityLevel],
+) -> Optional[str]:
+    """
+    ISO 12100 Performance Level required (PLr), via the ISO 13849-1 risk graph.
+    Deterministic S×F×P lookup over _PLR_MATRIX. Returns None if any axis is
+    missing. The LLM never produces PLr — it is always computed server-side.
+    """
+    if not severity or not frequency or not possibility:
+        return None
+    return _PLR_MATRIX.get((severity, frequency, possibility))
 
 
 # ── Comment models ────────────────────────────────────────────────────────────
@@ -133,6 +177,13 @@ class RiskAssessmentBase(BaseModel):
     asil:                       Optional[ASILLevel]            = None
     # SOTIF (ISO 21448) fields — always None for ISO 26262 studies
     unreasonable_risk:          Optional[bool]                 = None
+    # ISO 12100 (machinery) fields — always None for ISO 26262 / SOTIF studies.
+    # severity is reused for S1/S2; plr is computed server-side from the matrix.
+    frequency:                  Optional[FrequencyLevel]       = None
+    frequency_rationale:        Optional[str]                  = None
+    possibility_of_avoidance:   Optional[PossibilityLevel]     = None
+    possibility_rationale:      Optional[str]                  = None
+    plr:                        Optional[str]                  = None
     safety_goal:                Optional[str]                  = None
     safety_goal_id:             Optional[str]                  = None
     safe_state:                 Optional[str]                  = None
@@ -162,13 +213,18 @@ class RiskAssessmentUpdate(BaseModel):
     severity_rationale:         Optional[str]                  = None
     controllability:            Optional[ControllabilityLevel] = None
     controllability_rationale:  Optional[str]                  = None
+    # ISO 12100 (machinery) fields — client-writable; plr is excluded (server-only)
+    frequency:                  Optional[FrequencyLevel]       = None
+    frequency_rationale:        Optional[str]                  = None
+    possibility_of_avoidance:   Optional[PossibilityLevel]     = None
+    possibility_rationale:      Optional[str]                  = None
     safety_goal:                Optional[str]                  = None
     safety_goal_id:             Optional[str]                  = None
     safe_state:                 Optional[str]                  = None
     not_applicable:             Optional[bool]                 = None
     not_applicable_reason:      Optional[str]                  = None
     status:                     Optional[AssessmentStatus]     = None
-    # NOTE: asil and unreasonable_risk are intentionally excluded —
+    # NOTE: asil, unreasonable_risk and plr are intentionally excluded —
     # always recomputed server-side on save, never accepted from client.
 
 
@@ -183,9 +239,15 @@ class RiskAssessmentInDB(RiskAssessmentBase):
     unreasonable_risk:   Optional[bool]       = None
     crash_type: Optional[str] = None
     crash_type_ai_suggested: bool = False
-    ac: Optional[dict] = None 
+    ac: Optional[dict] = None
     change_log: Optional[List[dict]] = None
     change_log_reviewed_at:     Optional[datetime]             = None
+    # ISO 12100 (machinery) — re-declared for legacy docs predating these columns
+    frequency: Optional[FrequencyLevel] = None
+    frequency_rationale: Optional[str] = None
+    possibility_of_avoidance: Optional[PossibilityLevel] = None
+    possibility_rationale: Optional[str] = None
+    plr: Optional[str] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -227,6 +289,12 @@ class RiskAssessmentResponse(BaseModel):
     controllability_rationale:  Optional[str]                  = None
     asil:                       Optional[ASILLevel]            = None
     unreasonable_risk:          Optional[bool]                 = None   # SOTIF only
+    # ISO 12100 (machinery) — None for ISO 26262 / SOTIF
+    frequency:                  Optional[FrequencyLevel]       = None
+    frequency_rationale:        Optional[str]                  = None
+    possibility_of_avoidance:   Optional[PossibilityLevel]     = None
+    possibility_rationale:      Optional[str]                  = None
+    plr:                        Optional[str]                  = None
     safety_goal:                Optional[str]                  = None
     safety_goal_id:             Optional[str]                  = None
     safe_state:                 Optional[str]                  = None

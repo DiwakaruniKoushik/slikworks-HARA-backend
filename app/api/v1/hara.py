@@ -18,7 +18,7 @@ router = APIRouter()
 class HARACreate(BaseModel):
     name:       str                              = Field(..., min_length=1, max_length=200)
     origin:     Optional[str]                   = None          # "requirements" | None
-    study_type: Literal["iso26262", "sotif"] = "iso26262"
+    study_type: Literal["iso26262", "sotif", "iso12100"] = "iso26262"
 
 
 class HARAUpdate(BaseModel):

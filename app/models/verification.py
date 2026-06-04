@@ -87,6 +87,8 @@ class Stage3Details(BaseModel):
     #------- SOTIF additions ---------
     missing_crash_types:     int       = Field(False, serialization_alias="missingCrashTypes")
     unreasonable_risks_recomputed: int = Field(0, serialization_alias="unreasonableRisksRecomputed")
+    #------- ISO 12100 additions ---------
+    plrs_recomputed:         int       = Field(0, serialization_alias="plrsRecomputed")
 
     model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
 
@@ -124,7 +126,13 @@ class Stage4Details(BaseModel):
     crash_type_mismatches_corrected: int = Field(0, serialization_alias="crashTypeMismatchesCorrected")
     crash_type_mismatches_flagged:   int = Field(0, serialization_alias="crashTypeMismatchesFlagged")
     unreasonable_risks_recomputed:   int = Field(0, serialization_alias="unreasonableRisksRecomputed")
-    
+    #------- ISO 12100 additions ---------
+    frequency_corrections:       int = Field(0, serialization_alias="frequencyCorrections")
+    possibility_corrections:     int = Field(0, serialization_alias="possibilityCorrections")
+    frequency_clusters:          int = Field(0, serialization_alias="frequencyClusters")
+    possibility_clusters:        int = Field(0, serialization_alias="possibilityClusters")
+    plrs_recomputed:             int = Field(0, serialization_alias="plrsRecomputed")
+
     model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
 
 

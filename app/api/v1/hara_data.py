@@ -232,6 +232,106 @@ async def import_scenarios_from_batch(
     )
     return result
 
+
+# =============================================================================
+# LIFECYCLE / TASKS (ISO 12100)
+#
+# Stored in the SAME operating-scenarios collection (Task Type → type, Task →
+# scenario, plus frequency F1/F2). Read / update / delete reuse the
+# /operating-scenarios endpoints below — only creation differs.
+# =============================================================================
+
+class LifecycleManualRequest(BaseModel):
+    project_id:  str                          = Field(..., alias="projectId")
+    uploaded_by: str                          = Field(..., alias="uploadedBy")
+    tasks:       List[OperatingScenarioCreate]
+    model_config = ConfigDict(populate_by_name=True)
+
+
+@router.post(
+    "/{hara_study_id}/lifecycle-tasks/manual",
+    response_model=BulkUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Manually add ISO 12100 lifecycle tasks (also used for JSON upload)",
+)
+async def create_lifecycle_tasks_manual(
+    hara_study_id: str,
+    data:          LifecycleManualRequest,
+    db:            AsyncIOMotorDatabase = Depends(get_db),
+):
+    svc    = HaraDataService(db)
+    result = await svc.create_scenarios_bulk(
+        items=data.tasks, upload_method="manual",
+        uploaded_by=data.uploaded_by, project_id=data.project_id,
+        hara_study_id=hara_study_id,
+    )
+    user_email = await _get_user_email(data.uploaded_by, db)
+    await invalidate_verification(db, hara_study_id)
+    await _webhook(data.project_id, user_email, hara_study_id,
+                   metadata={"changeType": "lifecycle_task_add", "count": result.count})
+    return result
+
+
+@router.post(
+    "/{hara_study_id}/lifecycle-tasks/excel",
+    response_model=BulkUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Upload ISO 12100 lifecycle tasks from Excel",
+)
+async def create_lifecycle_tasks_excel(
+    hara_study_id: str,
+    project_id:    str        = Form(...),
+    uploaded_by:   str        = Form(...),
+    file:          UploadFile = File(...),
+    db:            AsyncIOMotorDatabase = Depends(get_db),
+):
+    if not file.filename.endswith((".xlsx", ".xls")):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File must be an Excel file (.xlsx or .xls)")
+    svc    = HaraDataService(db)
+    items  = await svc.parse_lifecycle_tasks_excel(await file.read())
+    result = await svc.create_scenarios_bulk(
+        items=items, upload_method="lifecycle_excel",
+        uploaded_by=uploaded_by, project_id=project_id,
+        hara_study_id=hara_study_id,
+    )
+    user_email = await _get_user_email(uploaded_by, db)
+    await invalidate_verification(db, hara_study_id)
+    await _webhook(project_id, user_email, hara_study_id,
+                   metadata={"changeType": "lifecycle_task_add", "count": result.count})
+    return result
+
+
+@router.post(
+    "/{hara_study_id}/lifecycle-tasks/image",
+    response_model=BulkUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Upload ISO 12100 lifecycle tasks from an image or PDF",
+)
+async def create_lifecycle_tasks_image(
+    hara_study_id: str,
+    project_id:    str        = Form(...),
+    uploaded_by:   str        = Form(...),
+    file:          UploadFile = File(...),
+    db:            AsyncIOMotorDatabase = Depends(get_db),
+):
+    ctype = file.content_type or ""
+    if not (ctype.startswith("image/") or ctype == "application/pdf"):
+        raise HTTPException(status_code=400, detail="File must be an image or a PDF")
+    file_b64  = base64.b64encode(await file.read()).decode("utf-8")
+    validated = await HaraImageProcessor().process_lifecycle_image(file_b64, ctype, hara_study_id)
+    svc    = HaraDataService(db)
+    result = await svc.create_scenarios_bulk(
+        items=validated, upload_method="lifecycle_image",
+        uploaded_by=uploaded_by, project_id=project_id,
+        hara_study_id=hara_study_id,
+    )
+    user_email = await _get_user_email(uploaded_by, db)
+    await invalidate_verification(db, hara_study_id)
+    await _webhook(project_id, user_email, hara_study_id,
+                   metadata={"changeType": "lifecycle_task_add", "count": result.count})
+    return result
+
+
 # =============================================================================
 # OPERATING SCENARIOS — READ / UPDATE / DELETE
 # =============================================================================

@@ -3,7 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 from app.config import settings
 from app.db import connect_to_mongo, close_mongo_connection
-from app.api.v1 import hara, vehicle_info, hara_data, hara_mapping, risk_assessment_router, acceptance_criteria
+from app.api.v1 import hara, vehicle_info, hara_data, hara_mapping, risk_assessment_router, acceptance_criteria, machine_info, machine_limits
 
 
 @asynccontextmanager
@@ -50,6 +50,8 @@ app.include_router(
 )
 app.include_router(acceptance_criteria.router,      prefix="/api/v1",      tags=["statistics"])
 app.include_router(acceptance_criteria.hara_router, prefix="/api/v1/hara", tags=["acceptance-criteria"])
+app.include_router(machine_info.router,   prefix="/api/v1/machine-info",   tags=["machine-info"])
+app.include_router(machine_limits.router, prefix="/api/v1/machine-limits", tags=["machine-limits"])
 
 @app.get("/")
 async def root():

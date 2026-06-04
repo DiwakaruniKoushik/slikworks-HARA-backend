@@ -27,6 +27,7 @@ from app.models.risk_assessment import (
     RiskAssessmentCommentInDB,
     compute_asil,
     compute_unreasonable_risk,
+    compute_plr,
 )
 from app.repos.risk_assessment_repo import RiskAssessmentRepository
 from app.services.acceptance_criteria_service import AcceptanceCriteriaService
@@ -492,6 +493,84 @@ Focus on functional insufficiency — not fault or failure."""
 
 
 # =============================================================================
+# ISO 12100 (MACHINERY SAFETY) PROMPTS
+# =============================================================================
+
+_ISO12100_SYSTEM_PROMPT = """You are an expert machinery-safety engineer applying ISO 12100 and the
+ISO 13849-1 risk graph. You assess a hazard that can occur while a person performs a specific
+lifecycle task on a machine. Return a structured JSON object — nothing else, no markdown, no explanation.
+
+The task's FREQUENCY/duration of exposure (F1/F2) is already provided by the user — do NOT generate it.
+You determine the Severity of harm and the Possibility of avoiding harm. The required Performance Level
+(PLr) is computed by the server from Severity × Frequency × Possibility — do NOT output PLr.
+
+Output MUST be valid JSON matching this exact schema:
+{
+  "not_applicable": <true|false>,
+  "not_applicable_reason": "<one sentence, or null if applicable>",
+  "hazardous_event": "<concise description of the harm to the person performing the task if the hazard manifests, or null if not_applicable>",
+  "severity": "<S1|S2 or null if not_applicable>",
+  "severity_rationale": "<1-2 sentences justifying severity, or null>",
+  "possibility_of_avoidance": "<P1|P2 or null if not_applicable>",
+  "possibility_rationale": "<1-2 sentences justifying the possibility of avoiding harm, or null>"
+}
+
+Severity of harm (ISO 13849-1):
+S1 = slight injury, normally reversible (e.g. bruise, minor laceration, recoverable).
+S2 = serious injury, normally irreversible, including death (e.g. amputation, crushing, fatal).
+Choose S2 whenever the credible worst-case outcome is irreversible or fatal.
+
+Possibility of avoiding or limiting harm (ISO 13849-1):
+P1 = possible under specific conditions (slow onset, hazard is recognisable, room/time to withdraw, trained operator).
+P2 = scarcely possible (sudden onset, high speed/energy, no escape route, hazard not perceptible in time).
+
+Not Applicable Rules:
+- Set not_applicable=true ONLY when the hazard physically CANNOT occur during this task, or it would
+  have zero consequence to any person. The bar is extremely high.
+- When not_applicable=true: set all other fields to null except not_applicable_reason.
+- When not_applicable=false: not_applicable_reason must be null, all other fields must be populated.
+
+Treat the machine limits and assumptions provided in the user prompt as hard constraints, and
+reference the most relevant ones in your rationale."""
+
+
+def _build_iso12100_user_prompt(
+    hazard_id:           str,
+    hazard_name:         str,
+    hazard_description:  str,
+    task_description:    str,
+    frequency:           str,
+    frequency_rationale: str,
+    assumptions:         list[str],
+    machine_limits:      list[str],
+) -> str:
+    assumptions_block = ""
+    if assumptions:
+        lines = [f"  {i+1}. {a}" for i, a in enumerate(assumptions)]
+        assumptions_block = (
+            "\nMachine-Information Assumptions (hard constraints — reference relevant ones in rationale):\n"
+            + "\n".join(lines)
+        )
+
+    limits_block = ""
+    if machine_limits:
+        lines = [f"  {i+1}. {l}" for i, l in enumerate(machine_limits)]
+        limits_block = "\nMachine Limits (use / space / time / other):\n" + "\n".join(lines)
+
+    return f"""Hazard ID: {hazard_id}
+Hazard Name: {hazard_name}
+Hazard Description: {hazard_description or 'Not provided'}
+Lifecycle Task: {task_description}
+
+User-provided Frequency/duration of exposure: {frequency}
+User-provided Frequency rationale: {frequency_rationale}
+{assumptions_block}{limits_block}
+
+Assess this hazard-task pair: determine the Severity of harm (S1/S2) and the Possibility of
+avoiding harm (P1/P2). Do not output PLr — the server computes it."""
+
+
+# =============================================================================
 # DEDUP PROMPT
 # =============================================================================
 
@@ -900,6 +979,97 @@ class RiskAssessmentService:
             hara_study_id=hara_study_id, hazard_id=hazard_id, scenario_id=scenario_id, **changes,
         )))
 
+    # ── ISO 12100 single-pair generation ──────────────────────────────────────
+
+    async def _generate_single_iso12100(
+        self,
+        hara_study_id:       str,
+        hazard_id:           str,
+        hazard_name:         str,
+        hazard_description:  str,
+        scenario_id:         str,
+        task_description:    str,
+        frequency:           str,
+        frequency_rationale: str,
+        assumptions:         list[str],
+        machine_limits:      list[str],
+        existing,
+    ) -> RiskAssessmentResponse:
+        client = get_anthropic_client()
+
+        # NOTE: ISO 12100 generation is NOT RAG-grounded in v1 (grounding deferred);
+        # _fetch_rag_context is intentionally not called.
+        prompt = _build_iso12100_user_prompt(
+            hazard_id, hazard_name, hazard_description,
+            task_description, frequency, frequency_rationale,
+            assumptions, machine_limits or [],
+        )
+
+        message = await client.messages.create(
+            model="claude-sonnet-4-20250514", max_tokens=1024,
+            system=[{"type": "text", "text": _ISO12100_SYSTEM_PROMPT,
+                     "cache_control": {"type": "ephemeral"}}],
+            messages=[{"role": "user", "content": prompt}],
+        )
+
+        raw = message.content[0].text.strip()
+        try:
+            ai_data = _extract_json(raw)
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Malformed JSON for {hazard_id}/{scenario_id}: {raw[:120]}") from exc
+
+        if ai_data.get("not_applicable"):
+            logger.info(f"ℹ️ ISO 12100 pair {hazard_id}/{scenario_id} N/A: {ai_data.get('not_applicable_reason')}")
+            changes = {
+                "frequency": frequency, "frequency_rationale": frequency_rationale,
+                "exposure": None, "exposure_rationale": None,
+                "not_applicable": True,
+                "not_applicable_reason": ai_data.get("not_applicable_reason"),
+                "hazardous_event": None,
+                "severity": None, "severity_rationale": None,
+                "possibility_of_avoidance": None, "possibility_rationale": None,
+                "controllability": None, "controllability_rationale": None,
+                "asil": None, "unreasonable_risk": None, "plr": None,
+                "safety_goal": None, "safety_goal_id": None, "safe_state": None,
+                "is_generated": True, "status": "in_progress",
+                "rag_chunks": None,
+            }
+            if existing:
+                log_entry = build_change_entry(existing, changes, "system:generate_all", "generate_all")
+                if log_entry:
+                    await append_change_log(self.repo.collection, str(existing.id), log_entry)
+                return self._to_response(await self.repo.update_fields(str(existing.id), changes))
+            return self._to_response(await self.repo.create(RiskAssessmentCreate(
+                hara_study_id=hara_study_id, hazard_id=hazard_id, scenario_id=scenario_id, **changes,
+            )))
+
+        s   = ai_data.get("severity")
+        p   = ai_data.get("possibility_of_avoidance")
+        plr = compute_plr(s, frequency, p)   # frequency is the user-provided task input
+
+        changes = {
+            "frequency": frequency, "frequency_rationale": frequency_rationale,
+            "exposure": None, "exposure_rationale": None,
+            "not_applicable": False, "not_applicable_reason": None,
+            "hazardous_event": ai_data.get("hazardous_event"),
+            "severity": s, "severity_rationale": ai_data.get("severity_rationale"),
+            "possibility_of_avoidance": p,
+            "possibility_rationale": ai_data.get("possibility_rationale"),
+            "controllability": None, "controllability_rationale": None,
+            "asil": None, "unreasonable_risk": None, "plr": plr,
+            "safety_goal": None, "safety_goal_id": None, "safe_state": None,
+            "is_generated": True, "status": "in_progress",
+            "rag_chunks": None,
+        }
+        if existing:
+            log_entry = build_change_entry(existing, changes, "system:generate_all", "generate_all")
+            if log_entry:
+                await append_change_log(self.repo.collection, str(existing.id), log_entry)
+            return self._to_response(await self.repo.update_fields(str(existing.id), changes))
+        return self._to_response(await self.repo.create(RiskAssessmentCreate(
+            hara_study_id=hara_study_id, hazard_id=hazard_id, scenario_id=scenario_id, **changes,
+        )))
+
     # ── Dispatcher ────────────────────────────────────────────────────────────
 
     async def _generate_single(
@@ -909,6 +1079,8 @@ class RiskAssessmentService:
         safety_goal_sequence: int, vehicle_info: dict, automation_type: str,
         assumptions: list[str], existing,
         function_guideword_links: list = None, study_type: str = "iso26262",
+        frequency: Optional[str] = None, frequency_rationale: str = "",
+        machine_limits: list = None,
     ) -> RiskAssessmentResponse:
         if study_type == "sotif":
             return await self._generate_single_sotif(
@@ -916,6 +1088,12 @@ class RiskAssessmentService:
                 scenario_id, scenario_description, exposure, exposure_rationale,
                 safety_goal_sequence, vehicle_info, automation_type, assumptions,
                 existing, function_guideword_links or [],
+            )
+        if study_type == "iso12100":
+            return await self._generate_single_iso12100(
+                hara_study_id, hazard_id, hazard_name, hazard_description,
+                scenario_id, scenario_description, frequency, frequency_rationale,
+                assumptions, machine_limits or [], existing,
             )
         return await self._generate_single_iso26262(
             hara_study_id, hazard_id, hazard_name, hazard_description,
@@ -932,7 +1110,7 @@ class RiskAssessmentService:
         logger.info(f"[GENERATE] study_type={study_type} for hara_study_id={hara_study_id}")
 
         hazard_docs = await self.hazards_col.find({"hara_study_id": hara_study_id}).to_list(length=None)
-        print(f"🔍 Hazards found: {len(hazard_docs)}")
+        logger.info(f"[generate] hazards found: {len(hazard_docs)}")
 
         if not hazard_docs:
             raise HTTPException(
@@ -950,16 +1128,35 @@ class RiskAssessmentService:
         scenario_docs = await self.scenarios_col.find({"hara_study_id": hara_study_id}).to_list(length=None)
         scenario_map = {str(s["_id"]): s for s in scenario_docs}
 
-        vehicle_info_doc = await self.studies_col.find_one({"hara_study_id": hara_study_id})
-        vehicle_info     = vehicle_info_doc or {}
-        automation_type  = vehicle_info.get("automation_type", "")
-
-        raw_assumptions = vehicle_info.get("assumptions") or []
-        assumptions: list[str] = [
-            a.get("description", "")
-            for a in raw_assumptions
-            if isinstance(a, dict) and a.get("description", "").strip()
-        ]
+        is_iso12100 = study_type == "iso12100"
+        machine_limits: list[str] = []
+        assumptions: list[str] = []
+        if is_iso12100:
+            # Machinery context: assumptions from hara_machine_info, limits from
+            # hara_machine_limits. No vehicle profile / automation type.
+            mi_doc = await self.db["hara_machine_info"].find_one({"hara_study_id": hara_study_id})
+            ml_doc = await self.db["hara_machine_limits"].find_one({"hara_study_id": hara_study_id})
+            vehicle_info    = {}
+            automation_type = ""
+            assumptions = [
+                a.get("description", "")
+                for a in ((mi_doc or {}).get("assumptions") or [])
+                if isinstance(a, dict) and a.get("description", "").strip()
+            ]
+            machine_limits = [
+                l.get("description", "")
+                for l in ((ml_doc or {}).get("limits") or [])
+                if isinstance(l, dict) and l.get("description", "").strip()
+            ]
+        else:
+            vehicle_info_doc = await self.studies_col.find_one({"hara_study_id": hara_study_id})
+            vehicle_info     = vehicle_info_doc or {}
+            automation_type  = vehicle_info.get("automation_type", "")
+            assumptions = [
+                a.get("description", "")
+                for a in (vehicle_info.get("assumptions") or [])
+                if isinstance(a, dict) and a.get("description", "").strip()
+            ]
 
         existing_docs = await self.repo.get_by_study(hara_study_id)
         existing_map: dict[str, object] = {
@@ -982,12 +1179,25 @@ class RiskAssessmentService:
                 scenario = scenario_map.get(sid)
                 if not scenario:
                     continue
-                exposure           = scenario.get("exposure")
-                exposure_rationale = scenario.get("exposure_rationale")
-                if not exposure:
-                    logger.warning(f"⚠️ Skipping {hid}/{sid} — exposure not set")
-                    missing_exposure += 1
-                    continue
+                if is_iso12100:
+                    # ISO 12100 lifecycle tasks carry frequency (F1/F2), not exposure.
+                    frequency           = scenario.get("frequency")
+                    frequency_rationale = scenario.get("frequency_rationale")
+                    if not frequency:
+                        logger.warning(f"⚠️ Skipping {hid}/{sid} — frequency not set")
+                        missing_exposure += 1
+                        continue
+                    exposure = None
+                    exposure_rationale = None
+                else:
+                    exposure           = scenario.get("exposure")
+                    exposure_rationale = scenario.get("exposure_rationale")
+                    if not exposure:
+                        logger.warning(f"⚠️ Skipping {hid}/{sid} — exposure not set")
+                        missing_exposure += 1
+                        continue
+                    frequency = None
+                    frequency_rationale = None
                 existing = existing_map.get(f"{hid}:{sid}")
                 if existing and existing.is_generated and not force:
                     skipped += 1
@@ -997,10 +1207,11 @@ class RiskAssessmentService:
                     sid, scenario.get("scenario", "") or scenario.get("description", ""),
                     exposure, exposure_rationale or "", sg_counter,
                     vehicle_info, automation_type, assumptions, existing, fgl, study_type,
+                    frequency, frequency_rationale or "", machine_limits,
                 ))
                 sg_counter += 1
 
-        print(f"🔍 tasks={len(tasks)}, skipped={skipped}, missing_exposure={missing_exposure}")
+        logger.info(f"[generate] tasks={len(tasks)}, skipped={skipped}, missing_exposure={missing_exposure}")
 
         if not tasks:
             all_assessments = await self.repo.get_by_study(hara_study_id)
@@ -1022,8 +1233,8 @@ class RiskAssessmentService:
             batch         = tasks[batch_start: batch_start + _GENERATION_BATCH_SIZE]
             batch_results = await asyncio.gather(*[_safe_generate(t) for t in batch])
             raw_results.extend(batch_results)
-            print(f"🔍 Batch {batch_start // _GENERATION_BATCH_SIZE + 1} complete "
-                  f"({batch_start + len(batch)}/{len(tasks)})")
+            logger.info(f"[generate] batch {batch_start // _GENERATION_BATCH_SIZE + 1} complete "
+                        f"({batch_start + len(batch)}/{len(tasks)})")
 
         generated_items      = []
         not_applicable_count = 0
@@ -1061,7 +1272,7 @@ class RiskAssessmentService:
                             hara_study_id=hara_study_id,
                             vehicle_type=vt,
                         )
-                        print(f"🔍 AC pass 2 — generated={ac_generated}, failed={ac_failed}")
+                        logger.info(f"[generate] AC pass 2 generated={ac_generated}, failed={ac_failed}")
                     except Exception as exc:
                         logger.error(f"AC pass 2 failed (non-fatal): {exc}")
             else:
@@ -1069,8 +1280,8 @@ class RiskAssessmentService:
 
         all_assessments = await self.repo.get_by_study(hara_study_id)
 
-        print(
-            f"🔍 Done — generated={len(generated_items)}, "
+        logger.info(
+            f"[generate] done generated={len(generated_items)}, "
             f"not_applicable={not_applicable_count}, skipped={skipped}, "
             f"failed={failed_count}, missing_exposure={missing_exposure}"
         )
@@ -1119,6 +1330,14 @@ class RiskAssessmentService:
             if "safety_goal" in changes and changes.get("safety_goal") and not changes.get("safety_goal_id"):
                 next_seq = await self.repo.get_next_safety_goal_sequence(existing.hara_study_id)
                 changes["safety_goal_id"] = f"SG-{next_seq:03d}"
+        elif study_type == "iso12100":
+            # Recompute PLr server-side from S/F/P (changed-or-existing). plr is
+            # excluded from RiskAssessmentUpdate so it can never come from the client.
+            s = changes.get("severity")                 or existing.severity
+            f = changes.get("frequency")                or existing.frequency
+            p = changes.get("possibility_of_avoidance") or existing.possibility_of_avoidance
+            if s and f and p:
+                changes["plr"] = compute_plr(s, f, p)
         else:
             if "safety_goal" in changes and changes.get("safety_goal") and not changes.get("safety_goal_id"):
                 next_seq = await self.repo.get_next_safety_goal_sequence(existing.hara_study_id)

@@ -44,7 +44,7 @@ from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pymongo import UpdateOne
 
-from app.models.risk_assessment import compute_asil
+from app.models.risk_assessment import compute_asil, compute_plr
 from app.models.verification import (
     Stage1Details,
     Stage1VerifyResponse,
@@ -744,13 +744,21 @@ class VerificationService:
         logger.info("Stage 3 verification starting for study=%s", hara_study_id)
         details = Stage3Details()
 
-        study_type = await self._get_study_type(hara_study_id)
-        is_sotif   = study_type == "sotif"
+        study_type  = await self._get_study_type(hara_study_id)
+        is_sotif    = study_type == "sotif"
+        is_iso12100 = study_type == "iso12100"
 
         # ── Load assumptions ─────────────────────────────────────────────────
-        vehicle_info_doc = await self.vehicle_info_col.find_one(
-            {"hara_study_id": hara_study_id}
-        )
+        # ISO 12100 assumptions live in hara_machine_info; ISO 26262 / SOTIF in
+        # hara_vehicle_info. Both store a flat list under `assumptions`.
+        if is_iso12100:
+            vehicle_info_doc = await self.db["hara_machine_info"].find_one(
+                {"hara_study_id": hara_study_id}
+            )
+        else:
+            vehicle_info_doc = await self.vehicle_info_col.find_one(
+                {"hara_study_id": hara_study_id}
+            )
         raw_assumptions = (vehicle_info_doc or {}).get("assumptions") or []
         assumptions: list[str] = [
             (a.get("description") or "").strip()
@@ -769,7 +777,7 @@ class VerificationService:
             logger.info("Stage 3 LLM sweep skipped — no assumptions configured")
         else:
             await self._run_stage3_assumption_sweep(
-                hara_study_id, assumptions, assumption_objects, details, is_sotif,
+                hara_study_id, assumptions, assumption_objects, details, is_sotif, is_iso12100,
             )
 
         # ── Block B: SOTIF crash_type completeness (always runs for SOTIF) ───
@@ -812,6 +820,7 @@ class VerificationService:
         assumption_objects: list[dict],
         details: Stage3Details,
         is_sotif: bool,
+        is_iso12100: bool = False,
     ) -> None:
         """Core LLM assumption sweep — shared between ISO 26262 and SOTIF."""
         hazard_docs     = await self.hazards_col.find({"hara_study_id": hara_study_id}).to_list(None)
@@ -886,7 +895,7 @@ class VerificationService:
                 new_ctl = sanitized.get("controllability", existing.get("controllability"))
                 exposure = existing.get("exposure")
 
-                if "severity" in sanitized or "controllability" in sanitized:
+                if "severity" in sanitized or "controllability" in sanitized or "possibility_of_avoidance" in sanitized:
                     if is_sotif:
                         if new_sev and new_ctl:
                             new_unr = self._compute_unreasonable_risk(new_sev, new_ctl)
@@ -897,6 +906,16 @@ class VerificationService:
                                     sanitized["safety_goal"]    = None
                                     sanitized["safety_goal_id"] = None
                                     sanitized["safe_state"]     = None
+                    elif is_iso12100:
+                        # ISO 12100: re-derive PLr from S × F × P. Frequency comes from the
+                        # task input (not assumption-driven); severity/possibility may shift.
+                        new_poss = sanitized.get("possibility_of_avoidance", existing.get("possibility_of_avoidance"))
+                        freq     = existing.get("frequency")
+                        if new_sev and freq and new_poss:
+                            new_plr = compute_plr(new_sev, freq, new_poss)
+                            if new_plr != existing.get("plr"):
+                                sanitized["plr"] = new_plr
+                                details.plrs_recomputed += 1
                     else:
                         if new_sev and new_ctl and exposure:
                             new_asil = compute_asil(exposure, new_sev, new_ctl)
@@ -911,7 +930,7 @@ class VerificationService:
                 details.violations_detected += 1
                 details.fields_corrected    += sum(
                     1 for k in sanitized
-                    if k not in ("asil", "unreasonable_risk", "safety_goal_id")
+                    if k not in ("asil", "unreasonable_risk", "plr", "safety_goal_id")
                 )
 
                 sanitized["updated_at"] = now
@@ -1005,8 +1024,9 @@ class VerificationService:
         logger.info("Stage 4 verification starting for study=%s", hara_study_id)
         details = Stage4Details()
 
-        study_type = await self._get_study_type(hara_study_id)
-        is_sotif   = study_type == "sotif"
+        study_type  = await self._get_study_type(hara_study_id)
+        is_sotif    = study_type == "sotif"
+        is_iso12100 = study_type == "iso12100"
 
         hazard_docs     = await self.hazards_col.find({"hara_study_id": hara_study_id}).to_list(None)
         scenario_docs   = await self.scenarios_col.find({"hara_study_id": hara_study_id}).to_list(None)
@@ -1050,7 +1070,10 @@ class VerificationService:
             self._apply_median_to_cluster(
                 cluster, "severity", self._SEVERITY_ORDER, eligible_by_id, patches,
             )
-        for cluster in ctl_clusters:
+        # ISO 12100 has no controllability axis — skip controllability clustering.
+        # (Possibility/frequency consistency clustering is a deferred follow-up; PLr
+        # is still re-derived below whenever severity normalization changes a row.)
+        for cluster in (ctl_clusters if not is_iso12100 else []):
             self._apply_median_to_cluster(
                 cluster, "controllability", self._CONTROLLABILITY_ORDER, eligible_by_id, patches,
             )
@@ -1073,6 +1096,16 @@ class VerificationService:
                                 patch["safety_goal"]    = None
                                 patch["safety_goal_id"] = None
                                 patch["safe_state"]     = None
+                elif is_iso12100:
+                    # Re-derive PLr after a severity normalization. Frequency and
+                    # possibility are taken from the existing row (not clustered in v1).
+                    new_poss = existing.get("possibility_of_avoidance")
+                    freq     = existing.get("frequency")
+                    if new_sev and freq and new_poss:
+                        new_plr = compute_plr(new_sev, freq, new_poss)
+                        if new_plr != existing.get("plr"):
+                            patch["plr"] = new_plr
+                            details.plrs_recomputed += 1
                 else:
                     if new_sev and new_ctl and exposure:
                         new_asil = compute_asil(exposure, new_sev, new_ctl)
