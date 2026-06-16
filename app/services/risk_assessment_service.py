@@ -274,7 +274,7 @@ def _build_user_prompt(
         label = _automation_labels.get(automation_type, automation_type)
         automation_block = f"\nVehicle Automation Type: {label}"
 
-    assumptions_block = ""
+    assumptaions_block = ""
     if assumptions:
         lines = [f"  {i+1}. {a}" for i, a in enumerate(assumptions)]
         assumptions_block = (
@@ -724,7 +724,7 @@ class RiskAssessmentService:
 
         try:
             message = await client.messages.create(
-                model="claude-sonnet-4-20250514", max_tokens=2048, temperature=0,
+                model=settings.LLM_MODEL, max_tokens=2048, temperature=0,
                 system=[{"type": "text", "text": _DEDUP_SYSTEM_PROMPT,
                          "cache_control": {"type": "ephemeral"}}],
                 messages=[{"role": "user", "content": prompt}],
@@ -812,7 +812,7 @@ class RiskAssessmentService:
         )
 
         message = await client.messages.create(
-            model="claude-sonnet-4-20250514", max_tokens=1024,
+            model=settings.LLM_MODEL, max_tokens=1024,
             system=[{"type": "text", "text": _SYSTEM_PROMPT,
                      "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content": prompt}],
@@ -915,7 +915,7 @@ class RiskAssessmentService:
         )
 
         message = await client.messages.create(
-            model="claude-sonnet-4-20250514", max_tokens=1024,
+            model=settings.LLM_MODEL, max_tokens=1024,
             system=[{"type": "text", "text": _SOTIF_SYSTEM_PROMPT,
                      "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content": prompt}],
@@ -1009,7 +1009,7 @@ class RiskAssessmentService:
         )
 
         message = await client.messages.create(
-            model="claude-sonnet-4-20250514", max_tokens=1024,
+            model=settings.LLM_MODEL, max_tokens=1024,
             system=[{"type": "text", "text": _ISO12100_SYSTEM_PROMPT,
                      "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content": prompt}],
