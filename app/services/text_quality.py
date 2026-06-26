@@ -241,6 +241,59 @@ def convert_imperial_to_metric(text: str | None) -> Tuple[str, int]:
 
 
 # =============================================================================
+# Robust JSON extractor — survives chain-of-thought leak and prose tails
+# =============================================================================
+
+def _extract_balanced_json_object(raw: str) -> str | None:
+    """
+    Find and return the FIRST top-level balanced { ... } JSON object in `raw`.
+    Returns None if no balanced object is found.
+
+    Handles three failure modes:
+    - Markdown fences (```json ... ```)
+    - Chain-of-thought leak ({...valid json...} Wait, that field is...)
+    - Mid-stream truncation (returns None if braces never balance)
+    """
+    # Strip markdown fences if present
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+        text = text.strip()
+
+    # Find first opening brace
+    start = text.find("{")
+    if start == -1:
+        return None
+
+    # Walk forward, counting braces, while tracking string state to avoid
+    # counting braces that appear inside string literals.
+    depth = 0
+    in_string = False
+    escape = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if escape:
+            escape = False
+            continue
+        if ch == "\\":
+            escape = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start: i + 1]
+    return None  # never balanced — truncation
+
+
+# =============================================================================
 # Grammar fix via Claude
 # =============================================================================
 
@@ -256,6 +309,12 @@ Rules:
 - If a field needs no changes, OMIT it from the output entirely.
 - Return ONLY a JSON object — no markdown, no explanation.
 
+OUTPUT FORMAT — STRICT:
+Your entire response must be a single JSON object and nothing else. After
+emitting the closing brace `}`, STOP IMMEDIATELY. Do not add commentary,
+re-examination, "wait" statements, or any text whatsoever after the closing
+brace. If every field is already correct, output exactly `{}` and stop.
+
 The user will provide a JSON object mapping field-key → text. Return a JSON
 object mapping field-key → corrected text, including ONLY the keys you
 actually changed."""
@@ -270,6 +329,11 @@ async def grammar_fix_batch(
     Send `fields` (key → text) to Claude. Returns dict of only the keys
     whose text was modified. Empty dict if no API key configured or
     LLM returned no edits.
+
+    Robust to three common LLM failure modes:
+    - Markdown fences around the JSON
+    - Chain-of-thought leak (prose after the closing brace)
+    - max_tokens truncation (logged distinctly)
     """
     # Drop empty fields — nothing to grammar-check
     payload = {k: v for k, v in fields.items() if v and v.strip()}
@@ -287,10 +351,12 @@ async def grammar_fix_batch(
             max_tokens=max_tokens,
             temperature=0,
             system=_GRAMMAR_SYSTEM_PROMPT,
-            messages=[{
-                "role":    "user",
-                "content": json.dumps(payload, ensure_ascii=False),
-            }],
+            messages=[
+                {
+                    "role":    "user",
+                    "content": json.dumps(payload, ensure_ascii=False),
+                },
+            ],
         )
     except httpx.HTTPError as exc:
         logger.error("Grammar LLM HTTP error: %s", exc)
@@ -301,15 +367,28 @@ async def grammar_fix_batch(
 
     if not response.content:
         return {}
+
+    # Distinguish truncation from other failure modes for better diagnostics
+    stop_reason = getattr(response, "stop_reason", None)
+    if stop_reason == "max_tokens":
+        logger.warning(
+            "Grammar LLM truncated at max_tokens=%d for fields=%s — raise budget or split payload",
+            max_tokens, list(payload.keys()),
+        )
+        return {}
+
     raw = response.content[0].text.strip()
-    if raw.startswith("```"):
-        # strip markdown fences if the model added them
-        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.MULTILINE)
+
+    # Extract the first balanced JSON object — survives prose tails / CoT leak
+    candidate = _extract_balanced_json_object(raw)
+    if candidate is None:
+        logger.warning("Grammar LLM produced no balanced JSON: %s", raw[:200])
+        return {}
 
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(candidate)
     except json.JSONDecodeError:
-        logger.warning("Grammar LLM returned non-JSON: %s", raw[:200])
+        logger.warning("Grammar LLM JSON candidate failed to parse: %s", candidate[:200])
         return {}
 
     if not isinstance(parsed, dict):
@@ -421,14 +500,23 @@ async def check_assumption_violations(
 
     if not response.content:
         return {}
+
+    if getattr(response, "stop_reason", None) == "max_tokens":
+        logger.warning("Assumption LLM truncated at max_tokens=%d", max_tokens)
+        return {}
+
     raw = response.content[0].text.strip()
-    if raw.startswith("```"):
-        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.MULTILINE)
+
+    # Use the same robust extractor — survives prose tails
+    candidate = _extract_balanced_json_object(raw)
+    if candidate is None:
+        logger.warning("Assumption LLM produced no balanced JSON: %s", raw[:200])
+        return {}
 
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(candidate)
     except json.JSONDecodeError:
-        logger.warning("Assumption LLM returned non-JSON: %s", raw[:200])
+        logger.warning("Assumption LLM JSON candidate failed to parse: %s", candidate[:200])
         return {}
 
     if not isinstance(parsed, dict):
@@ -500,12 +588,13 @@ async def cluster_for_consistency(
         }
     Singleton clusters are dropped. Unknown ids are filtered.
     """
+    empty = {"severity_clusters": [], "controllability_clusters": []}
     if not rows:
-        return {"severity_clusters": [], "controllability_clusters": []}
+        return empty
 
     if not settings.ANTHROPIC_API_KEY:
         logger.warning("ANTHROPIC_API_KEY not set — skipping consistency clustering")
-        return {"severity_clusters": [], "controllability_clusters": []}
+        return empty
 
     client = AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
     try:
@@ -521,25 +610,33 @@ async def cluster_for_consistency(
         )
     except httpx.HTTPError as exc:
         logger.error("Consistency LLM HTTP error: %s", exc)
-        return {"severity_clusters": [], "controllability_clusters": []}
+        return empty
     except Exception as exc:
         logger.error("Consistency LLM call failed: %s", exc)
-        return {"severity_clusters": [], "controllability_clusters": []}
+        return empty
 
     if not response.content:
-        return {"severity_clusters": [], "controllability_clusters": []}
+        return empty
+
+    if getattr(response, "stop_reason", None) == "max_tokens":
+        logger.warning("Consistency LLM truncated at max_tokens=%d", max_tokens)
+        return empty
+
     raw = response.content[0].text.strip()
-    if raw.startswith("```"):
-        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.MULTILINE)
+
+    candidate = _extract_balanced_json_object(raw)
+    if candidate is None:
+        logger.warning("Consistency LLM produced no balanced JSON: %s", raw[:200])
+        return empty
 
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(candidate)
     except json.JSONDecodeError:
-        logger.warning("Consistency LLM returned non-JSON: %s", raw[:200])
-        return {"severity_clusters": [], "controllability_clusters": []}
+        logger.warning("Consistency LLM JSON candidate failed to parse: %s", candidate[:200])
+        return empty
 
     if not isinstance(parsed, dict):
-        return {"severity_clusters": [], "controllability_clusters": []}
+        return empty
 
     valid_ids = {str(r.get("id")) for r in rows}
 

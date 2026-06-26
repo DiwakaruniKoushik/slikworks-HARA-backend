@@ -35,8 +35,11 @@ from app.services.acceptance_criteria_service import AcceptanceCriteriaService
 
 logger = logging.getLogger(__name__)
 
-# ── Batch size for parallel AI calls ─────────────────────────────────────────
-_GENERATION_BATCH_SIZE = 1
+# ── Fully parallel generation ────────────────────────────────────────────────
+#    All tasks fired via one asyncio.gather. Tier 2 limits: 1,000 RPM /
+#    ~450k input TPM / ~90k output TPM. The SDK auto-retries on 429s; expect
+#    ~30–60s wall-clock for 100 calls due to output-TPM throttling. Comfortably
+#    under Railway's 5-minute proxy timeout.
 
 # ── Controllability int maps ──────────────────────────────────────────────────
 _C_MAP = {"C0": 0, "C1": 1, "C2": 2, "C3": 3}
@@ -1231,13 +1234,12 @@ class RiskAssessmentService:
                 logger.error(f"❌ Generation failed for {args[1]}/{args[4]}: {exc}")
                 return None, str(exc)
 
-        raw_results = []
-        for batch_start in range(0, len(tasks), _GENERATION_BATCH_SIZE):
-            batch         = tasks[batch_start: batch_start + _GENERATION_BATCH_SIZE]
-            batch_results = await asyncio.gather(*[_safe_generate(t) for t in batch])
-            raw_results.extend(batch_results)
-            logger.info(f"[generate] batch {batch_start // _GENERATION_BATCH_SIZE + 1} complete "
-                        f"({batch_start + len(batch)}/{len(tasks)})")
+        # ── Fully parallel: fire every task at once via a single asyncio.gather.
+        #    The Anthropic SDK auto-retries on 429s with exponential backoff,
+        #    so output-TPM throttling is handled transparently.
+        logger.info(f"[generate] firing {len(tasks)} parallel LLM calls")
+        raw_results = await asyncio.gather(*[_safe_generate(t) for t in tasks])
+        logger.info(f"[generate] all {len(tasks)} calls returned")
 
         generated_items      = []
         not_applicable_count = 0
