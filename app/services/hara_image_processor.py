@@ -6,6 +6,7 @@ from typing import List
 
 from fastapi import HTTPException, status
 
+from app.config import settings
 from app.models.hara_data import OperatingScenarioCreate
 
 _VALID_EXPOSURE = {"E0", "E1", "E2", "E3", "E4"}
@@ -80,8 +81,8 @@ class HaraImageProcessor:
     ) -> List[OperatingScenarioCreate]:
         try:
             response = self._client.messages.create(
-                model="claude-opus-4-5",
-                max_tokens=2048,
+                model=settings.LLM_MODEL,
+                max_tokens=8192,
                 messages=[
                     {
                         "role": "user",
@@ -198,8 +199,8 @@ class HaraImageProcessor:
         )
         try:
             response = self._client.messages.create(
-                model="claude-opus-4-5",
-                max_tokens=2048,
+                model=settings.LLM_MODEL,
+                max_tokens=8192,
                 messages=[{
                     "role": "user",
                     "content": [
@@ -247,8 +248,8 @@ class HaraImageProcessor:
         """Extract ISO 12100 lifecycle/task rows from an image OR PDF."""
         try:
             response = self._client.messages.create(
-                model="claude-opus-4-5",
-                max_tokens=2048,
+                model=settings.LLM_MODEL,
+                max_tokens=8192,
                 messages=[{
                     "role": "user",
                     "content": [

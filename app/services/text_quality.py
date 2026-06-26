@@ -264,7 +264,7 @@ actually changed."""
 async def grammar_fix_batch(
     fields: Dict[str, str],
     *,
-    max_tokens: int = 4096,
+    max_tokens: int = 8192,
 ) -> Dict[str, str]:
     """
     Send `fields` (key → text) to Claude. Returns dict of only the keys

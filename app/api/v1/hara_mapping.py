@@ -623,7 +623,7 @@ async def ai_recommend_mapping(
 
     try:
         message = await client.messages.create(
-            model=settings.LLM_MODEL, max_tokens=4096, temperature=0,
+            model=settings.LLM_MODEL, max_tokens=8192, temperature=0,
             system=system_prompt,
             messages=[{"role": "user", "content": prompt}],
         )
