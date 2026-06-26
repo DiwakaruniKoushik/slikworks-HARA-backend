@@ -274,7 +274,7 @@ def _build_user_prompt(
         label = _automation_labels.get(automation_type, automation_type)
         automation_block = f"\nVehicle Automation Type: {label}"
 
-    assumptaions_block = ""
+    assumptions_block = ""
     if assumptions:
         lines = [f"  {i+1}. {a}" for i, a in enumerate(assumptions)]
         assumptions_block = (
