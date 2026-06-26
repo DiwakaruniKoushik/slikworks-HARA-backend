@@ -36,7 +36,7 @@ from app.services.acceptance_criteria_service import AcceptanceCriteriaService
 logger = logging.getLogger(__name__)
 
 # ── Batch size for parallel AI calls ─────────────────────────────────────────
-_GENERATION_BATCH_SIZE = 10
+_GENERATION_BATCH_SIZE = 1
 
 # ── Controllability int maps ──────────────────────────────────────────────────
 _C_MAP = {"C0": 0, "C1": 1, "C2": 2, "C3": 3}

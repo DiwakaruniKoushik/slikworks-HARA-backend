@@ -264,7 +264,7 @@ actually changed."""
 async def grammar_fix_batch(
     fields: Dict[str, str],
     *,
-    max_tokens: int = 8192,
+    max_tokens: int = 16384,
 ) -> Dict[str, str]:
     """
     Send `fields` (key → text) to Claude. Returns dict of only the keys
@@ -374,7 +374,7 @@ async def check_assumption_violations(
     assumptions: List[str],
     rows:        List[Dict[str, object]],
     *,
-    max_tokens:  int = 8192,
+    max_tokens:  int = 16384,
 ) -> Dict[str, Dict[str, object]]:
     """
     Send a batch of assessment rows and the project assumptions to Claude.
