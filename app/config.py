@@ -165,7 +165,7 @@ class Settings(BaseSettings):
     # LLM CONFIGURATION
     # ==========================================================================
     ANTHROPIC_API_KEY: str = os.getenv("ANTHROPIC_API_KEY", "")
-    LLM_MODEL:         str = os.getenv("LLM_MODEL", "claude-sonnet-4-20250514")
+    LLM_MODEL:         str = os.getenv("LLM_MODEL", "claude-sonnet-4-6")
 
     class Config:
         env_file       = ".env"

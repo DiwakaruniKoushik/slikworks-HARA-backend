@@ -182,8 +182,8 @@ class AcceptanceCriteriaService:
 
         try:
             msg = await client.messages.create(
-                model       = "claude-sonnet-4-20250514",
-                max_tokens  = 256,
+                model       = settings.LLM_MODEL,
+                max_tokens  = 2048,
                 temperature = 0,
                 system      = [{"type": "text", "text": _CRASH_TYPE_SYSTEM_PROMPT,
                                 "cache_control": {"type": "ephemeral"}}],

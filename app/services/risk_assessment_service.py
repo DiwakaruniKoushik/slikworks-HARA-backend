@@ -724,7 +724,7 @@ class RiskAssessmentService:
 
         try:
             message = await client.messages.create(
-                model=settings.LLM_MODEL, max_tokens=2048, temperature=0,
+                model=settings.LLM_MODEL, max_tokens=8192, temperature=0,
                 system=[{"type": "text", "text": _DEDUP_SYSTEM_PROMPT,
                          "cache_control": {"type": "ephemeral"}}],
                 messages=[{"role": "user", "content": prompt}],
@@ -812,7 +812,7 @@ class RiskAssessmentService:
         )
 
         message = await client.messages.create(
-            model=settings.LLM_MODEL, max_tokens=1024,
+            model=settings.LLM_MODEL, max_tokens=8192,
             system=[{"type": "text", "text": _SYSTEM_PROMPT,
                      "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content": prompt}],
@@ -915,7 +915,7 @@ class RiskAssessmentService:
         )
 
         message = await client.messages.create(
-            model=settings.LLM_MODEL, max_tokens=1024,
+            model=settings.LLM_MODEL, max_tokens=8192,
             system=[{"type": "text", "text": _SOTIF_SYSTEM_PROMPT,
                      "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content": prompt}],
@@ -1009,7 +1009,7 @@ class RiskAssessmentService:
         )
 
         message = await client.messages.create(
-            model=settings.LLM_MODEL, max_tokens=1024,
+            model=settings.LLM_MODEL, max_tokens=8192,
             system=[{"type": "text", "text": _ISO12100_SYSTEM_PROMPT,
                      "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content": prompt}],
