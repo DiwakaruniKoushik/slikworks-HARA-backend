@@ -153,6 +153,8 @@ tmp/
 # MongoDB data
 mongodb_data/
 
-# Test files
-test_*.py
-*_test.py
+# Linter cache
+.ruff_cache/
+
+# Merge-conflict leftovers (you're on feature/collaboration → main merges likely)
+*.orig

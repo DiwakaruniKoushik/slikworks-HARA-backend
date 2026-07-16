@@ -1,0 +1,49 @@
+[run]
+branch = True
+source = app
+
+[report]
+show_missing = True
+skip_covered = False
+# fail_under stays 0 until the suite is complete, then set to (actual − 3)
+# for CI headroom — same pattern as RBD (95) / FMEA (80). Raising it now
+# would red-gate an incomplete suite.
+fail_under = 92
+exclude_lines =
+    pragma: no cover
+    if TYPE_CHECKING:
+    raise NotImplementedError
+
+# =============================================================================
+# UNTESTABLE FLOOR — confirmed file-by-file after the suite landed (blended 85%).
+# No pragma on live code: these lines stay VISIBLY UNCOVERED here rather than
+# being hidden or omitted. Faking the infrastructure to cover them would produce
+# green checks that assert nothing. Do NOT add pragma/omit to inflate the number.
+#
+#   app/deps.py                          (19%)  lines 50-81, 96-142
+#       get_db / get_mongo_user_id — replaced by FastAPI dependency_overrides in
+#       every test; the real bodies never run under ASGITransport.
+#   app/services/rag_service.py          (16%)  lines 38-104
+#       _fetch_rag_context — only runs with RAG_ENABLED=True against a live RAG
+#       stack; tests set RAG_ENABLED=False so it early-returns.
+#   app/config.py                        (64%)  Settings env parsing + validators
+#       pydantic-settings loading not exercised under the injected test env.
+#   app/db.py                            (69%)  lines 13-18
+#       connect_to_mongo / close — Motor lifespan; ASGITransport skips
+#       startup/shutdown and tests use a per-test testcontainer client.
+#   app/services/hara_image_processor.py (47%)  vision-parser error arms
+#       sync-LLM vision parser; uncovered lines are malformed-response handling
+#       that would need fabricated bad payloads for no behavioral gain.
+#   app/main.py                          (89%)  lines 22-24
+#       FastAPI lifespan startup lines — not run under ASGITransport.
+#
+# NOTE (corrections to earlier candidate list):
+#   - vehicle_info_repo.delete_by_study_id is NOT dead — the service calls it and
+#     it raises TypeError (mishandles the pymongo DeleteResult). Pinned as
+#     xfail(strict) + companion in test_vehicle_info.py, not floored here.
+#   - architecture router isn't mounted, so its SERVICE/REPO are tested directly
+#     (test_architecture.py); the unmounted route tier is the only uncovered part.
+#
+# These six cap the achievable blended total at ~86-88%; 85% is honest with every
+# testable file at/near its ceiling.
+# =============================================================================
